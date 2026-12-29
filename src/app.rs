@@ -159,6 +159,7 @@ pub struct RustMsshApp {
     panes: Vec<TerminalPane>,
     focused_pane_id: Option<String>,
     zoomed_pane_id: Option<String>,
+    request_terminal_focus: bool,
     sync_mode: bool,
     sync_line_buffer: String,
 
@@ -183,6 +184,7 @@ impl RustMsshApp {
             panes: Vec::new(),
             focused_pane_id: None,
             zoomed_pane_id: None,
+            request_terminal_focus: false,
             sync_mode: false,
             sync_line_buffer: String::new(),
             host_editor: None,
@@ -212,6 +214,7 @@ impl RustMsshApp {
         if let Some(pid) = last_pane_id {
             self.focused_pane_id = Some(pid);
             self.zoomed_pane_id = None;
+            self.request_terminal_focus = true;
             self.status_toast = Some(format!("已打开 {launched} 个终端"));
         }
     }
@@ -284,12 +287,17 @@ impl RustMsshApp {
     }
 
     fn handle_terminal_input(&mut self, ctx: &egui::Context) {
-        // Do not capture keyboard events while modals or text inputs have focus
-        if self.host_editor.is_some()
-            || self.pending_confirm.is_some()
-            || ctx.egui_wants_keyboard_input()
-            || self.panes.is_empty()
-        {
+        if self.host_editor.is_some() || self.pending_confirm.is_some() || self.panes.is_empty() {
+            return;
+        }
+
+        let terminal_has_focus = self
+            .focused_pane_id
+            .as_ref()
+            .map(|pid| ctx.memory(|m| m.has_focus(terminal_focus_id(pid))))
+            .unwrap_or(false);
+
+        if !terminal_has_focus {
             return;
         }
 
@@ -408,6 +416,7 @@ impl RustMsshApp {
                             ViewMode::Tabs => {
                                 self.view_mode = ViewMode::Grid;
                                 self.zoomed_pane_id = None;
+                                self.request_terminal_focus = true;
                             }
                             ViewMode::Grid => {
                                 self.view_mode = ViewMode::Tabs;
@@ -415,6 +424,7 @@ impl RustMsshApp {
                                 self.sync_mode = false;
                                 self.sync_line_buffer.clear();
                                 self.zoomed_pane_id = None;
+                                self.request_terminal_focus = true;
                             }
                         }
                     }
@@ -444,6 +454,7 @@ impl RustMsshApp {
                         if ui.add(sync_btn).clicked() {
                             self.sync_mode = !self.sync_mode;
                             self.sync_line_buffer.clear();
+                            self.request_terminal_focus = true;
                         }
                     }
 
@@ -824,6 +835,7 @@ impl RustMsshApp {
                                                         {
                                                             self.focused_pane_id =
                                                                 Some(pane.pane_id.clone());
+                                                            self.request_terminal_focus = true;
                                                         }
                                                         if ui
                                                             .small_button("↻")
@@ -1012,23 +1024,39 @@ impl RustMsshApp {
                                                 });
                                         }
 
-                                        // Terminal canvas
+                                        // Terminal canvas with dedicated focusable ID + focus lock filter
                                         let term_size = Vec2::new(
                                             pane_w - 2.0,
                                             (pane_h - header_used - 2.0).max(60.0),
                                         );
-                                        let (rect, resp) =
-                                            ui.allocate_exact_size(term_size, Sense::click());
+                                        let (rect, _) =
+                                            ui.allocate_exact_size(term_size, Sense::hover());
+                                        let focus_id = terminal_focus_id(&pane_id);
+                                        let resp = ui.interact(rect, focus_id, Sense::click());
 
                                         if resp.clicked() {
                                             self.focused_pane_id = Some(pane_id.clone());
-                                            // Release focus from any TextEdit so Tab/Ctrl+C/keys go to terminal
+                                            resp.request_focus();
+                                        } else if is_focused && self.request_terminal_focus {
+                                            resp.request_focus();
+                                            self.request_terminal_focus = false;
+                                        }
+
+                                        if resp.has_focus() {
                                             ctx.memory_mut(|m| {
-                                                if let Some(id) = m.focused() {
-                                                    m.surrender_focus(id);
-                                                }
+                                                m.set_focus_lock_filter(
+                                                    focus_id,
+                                                    egui::EventFilter {
+                                                        tab: true,
+                                                        horizontal_arrows: true,
+                                                        vertical_arrows: true,
+                                                        escape: true,
+                                                    },
+                                                );
                                             });
                                         }
+
+                                        let is_keyboard_focused = is_focused && resp.has_focus();
 
                                         if resp.hovered() {
                                             let scroll_y =
@@ -1044,7 +1072,7 @@ impl RustMsshApp {
                                         let painter = ui.painter_at(rect);
                                         let (fit_cols, fit_rows) = self.panes[pane_idx]
                                             .emulator
-                                            .render(&painter, rect, font_size, is_focused);
+                                            .render(&painter, rect, font_size, is_keyboard_focused);
 
                                         if self.panes[pane_idx]
                                             .emulator
@@ -1434,6 +1462,10 @@ impl egui_software_backend::App for RustMsshApp {
 
         self.handle_terminal_input(&ctx);
     }
+}
+
+fn terminal_focus_id(pane_id: &str) -> egui::Id {
+    egui::Id::new(("terminal_canvas", pane_id))
 }
 
 fn status_dot_color(status: &PaneStatus) -> Color32 {
