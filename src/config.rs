@@ -1,3 +1,4 @@
+use crate::crypto::{decrypt_secret, encrypt_secret, is_encrypted};
 use anyhow::{bail, Context, Result};
 use directories::ProjectDirs;
 use egui::{Key, Modifiers};
@@ -380,8 +381,36 @@ impl AppConfig {
         }
         let raw = fs::read_to_string(path)
             .with_context(|| format!("读取配置文件失败: {}", path.display()))?;
-        let cfg: AppConfig = serde_json::from_str(&raw)
+        let mut cfg: AppConfig = serde_json::from_str(&raw)
             .with_context(|| format!("解析配置文件失败: {}", path.display()))?;
+
+        let mut had_plaintext = false;
+        for host in &mut cfg.hosts {
+            match &mut host.auth {
+                AuthMethod::Password { password } => {
+                    if !password.is_empty() && !is_encrypted(password) {
+                        had_plaintext = true;
+                    }
+                    if let Ok(plain) = decrypt_secret(password) {
+                        *password = plain;
+                    }
+                }
+                AuthMethod::PrivateKey { passphrase, .. } => {
+                    if !passphrase.is_empty() && !is_encrypted(passphrase) {
+                        had_plaintext = true;
+                    }
+                    if let Ok(plain) = decrypt_secret(passphrase) {
+                        *passphrase = plain;
+                    }
+                }
+            }
+        }
+
+        // Automatically migrate legacy plaintext credentials on disk to encrypted form
+        if had_plaintext {
+            let _ = cfg.save_to(path);
+        }
+
         Ok(cfg)
     }
 
@@ -391,7 +420,24 @@ impl AppConfig {
                 fs::create_dir_all(parent)?;
             }
         }
-        let data = serde_json::to_string_pretty(self)?;
+
+        let mut to_save = self.clone();
+        for host in &mut to_save.hosts {
+            match &mut host.auth {
+                AuthMethod::Password { password } => {
+                    if !password.is_empty() {
+                        *password = encrypt_secret(password)?;
+                    }
+                }
+                AuthMethod::PrivateKey { passphrase, .. } => {
+                    if !passphrase.is_empty() {
+                        *passphrase = encrypt_secret(passphrase)?;
+                    }
+                }
+            }
+        }
+
+        let data = serde_json::to_string_pretty(&to_save)?;
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, data)
             .with_context(|| format!("写入临时配置失败: {}", tmp.display()))?;

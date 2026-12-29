@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod crypto;
 mod import_export;
 mod layout;
 mod safety;
