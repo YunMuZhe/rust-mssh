@@ -237,7 +237,7 @@ impl RustMsshApp {
         // Do not capture keyboard events while modals or text inputs have focus
         if self.host_editor.is_some()
             || self.pending_confirm.is_some()
-            || ctx.wants_keyboard_input()
+            || ctx.egui_wants_keyboard_input()
             || self.panes.is_empty()
         {
             return;
@@ -299,20 +299,20 @@ impl RustMsshApp {
         }
     }
 
-    fn render_top_bar(&mut self, ctx: &egui::Context) {
+    fn render_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let sync_bar_bg = if self.sync_mode {
             Color32::from_rgb(110, 22, 28)
         } else {
             Color32::from_rgb(26, 30, 38)
         };
 
-        egui::TopBottomPanel::top("top_toolbar")
+        egui::Panel::top("top_toolbar")
             .frame(
                 Frame::NONE
                     .fill(sync_bar_bg)
                     .inner_margin(Margin::symmetric(10, 6)),
             )
-            .show(ctx, |ui| {
+            .show_inside(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button(if self.show_sidebar {
@@ -434,22 +434,22 @@ impl RustMsshApp {
             });
     }
 
-    fn render_sidebar(&mut self, ctx: &egui::Context) {
+    fn render_sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if !self.show_sidebar {
             return;
         }
 
-        egui::SidePanel::left("host_sidebar")
+        egui::Panel::left("host_sidebar")
             .resizable(true)
-            .default_width(270.0)
-            .min_width(220.0)
-            .max_width(420.0)
+            .default_size(270.0)
+            .min_size(220.0)
+            .max_size(420.0)
             .frame(
                 Frame::NONE
                     .fill(Color32::from_rgb(22, 25, 33))
                     .inner_margin(Margin::same(10)),
             )
-            .show(ctx, |ui| {
+            .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading(RichText::new("主机管理").color(Color32::WHITE));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -728,7 +728,7 @@ impl RustMsshApp {
             });
     }
 
-    fn render_terminal_grid(&mut self, ctx: &egui::Context) {
+    fn render_terminal_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let outer_stroke = if self.sync_mode {
             Stroke::new(3.0_f32, Color32::from_rgb(239, 68, 68))
         } else {
@@ -742,7 +742,7 @@ impl RustMsshApp {
                     .stroke(outer_stroke)
                     .inner_margin(Margin::same(6)),
             )
-            .show(ctx, |ui| {
+            .show_inside(ui, |ui| {
                 if self.panes.is_empty() {
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
@@ -945,7 +945,7 @@ impl RustMsshApp {
                                         }
 
                                         if resp.hovered() {
-                                            let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+                                            let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
                                             if scroll_y.abs() > 1.0 {
                                                 let lines = (scroll_y / 20.0).round() as isize;
                                                 if lines != 0 {
@@ -1299,27 +1299,29 @@ impl RustMsshApp {
     }
 }
 
-impl eframe::App for RustMsshApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl egui_software_backend::App for RustMsshApp {
+    fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        _software_backend: &mut egui_software_backend::SoftwareBackend,
+    ) {
+        let ctx = ui.ctx().clone();
+
         // Poll async SSH events for all panes
         for pane in &mut self.panes {
             pane.poll_events();
         }
 
-        self.render_top_bar(ctx);
-        self.render_sidebar(ctx);
-        self.render_terminal_grid(ctx);
-        self.render_host_editor_modal(ctx);
-        self.render_confirmation_modal(ctx);
+        self.render_top_bar(ui, &ctx);
 
-        // Status footer
-        egui::TopBottomPanel::bottom("status_footer")
+        // Status footer (placed before CentralPanel so it reserves bottom space cleanly)
+        egui::Panel::bottom("status_footer")
             .frame(
                 Frame::NONE
                     .fill(Color32::from_rgb(20, 23, 30))
                     .inner_margin(Margin::symmetric(10, 3)),
             )
-            .show(ctx, |ui| {
+            .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     let msg = self.status_toast.as_deref().unwrap_or(
                         "提示: 左键点击切分屏 | 滚轮翻日志 | 勾选多台点击「一键多屏」自动平铺",
@@ -1339,7 +1341,12 @@ impl eframe::App for RustMsshApp {
                 });
             });
 
-        self.handle_terminal_input(ctx);
+        self.render_sidebar(ui, &ctx);
+        self.render_terminal_grid(ui, &ctx);
+        self.render_host_editor_modal(&ctx);
+        self.render_confirmation_modal(&ctx);
+
+        self.handle_terminal_input(&ctx);
     }
 }
 

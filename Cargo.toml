@@ -6,8 +6,8 @@ description = "Lightweight portable Rust multi-SSH client with multi-hop jump ho
 license = "MIT"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["wgpu", "glow", "default_fonts", "accesskit"] }
-egui = "0.31"
+egui = { version = "0.34", features = ["default_fonts"] }
+egui_software_backend = { version = "0.0.3", features = ["winit"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 russh = "0.48"
 russh-keys = "0.48"

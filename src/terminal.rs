@@ -81,7 +81,7 @@ impl TerminalEmulator {
         painter.rect_filled(rect, 0.0, bg_default);
 
         let font_id = FontId::monospace(font_size);
-        let cell_width = painter.fonts(|f| f.glyph_width(&font_id, 'W')).max(font_size * 0.58);
+        let cell_width = painter.fonts_mut(|f| f.glyph_width(&font_id, 'W')).max(font_size * 0.58);
         let cell_height = (font_size * 1.28).ceil();
 
         let padding = 4.0;

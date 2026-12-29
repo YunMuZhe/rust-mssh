@@ -8,8 +8,8 @@ mod ssh;
 mod terminal;
 
 use app::RustMsshApp;
-use eframe::egui_wgpu::{wgpu, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
-use egui::{FontData, FontDefinitions, FontFamily};
+use egui::{vec2, FontData, FontDefinitions, FontFamily};
+use egui_software_backend::SoftwareBackendAppConfiguration;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -43,101 +43,6 @@ fn install_panic_hook() {
     }));
 }
 
-fn make_wgpu_config() -> WgpuConfiguration {
-    let mut setup = WgpuSetupCreateNew::default();
-    setup.instance_descriptor.backends = wgpu::Backends::all();
-    setup.power_preference = wgpu::PowerPreference::LowPower;
-
-    // Allow selecting Windows WARP / Microsoft Basic Render Driver (DeviceType::Cpu)
-    // when no hardware GPU is available (e.g., Windows Server over RDP).
-    setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
-        let mut candidates: Vec<(u8, &wgpu::Adapter)> = adapters
-            .iter()
-            .filter(|a| surface.map_or(true, |s| a.is_surface_supported(s)))
-            .map(|a| {
-                let info = a.get_info();
-                let priority = match info.device_type {
-                    wgpu::DeviceType::DiscreteGpu => 0,
-                    wgpu::DeviceType::IntegratedGpu => 1,
-                    wgpu::DeviceType::VirtualGpu => 2,
-                    wgpu::DeviceType::Cpu => 3,
-                    wgpu::DeviceType::Other => 4,
-                };
-                (priority, a)
-            })
-            .collect();
-
-        candidates.sort_by_key(|(prio, _)| *prio);
-
-        if let Some((_, best)) = candidates.first() {
-            let info = best.get_info();
-            tracing::info!(
-                "Selected wgpu adapter: {} ({:?}, {:?})",
-                info.name,
-                info.device_type,
-                info.backend
-            );
-            Ok((*best).clone())
-        } else {
-            let summary: Vec<String> = adapters
-                .iter()
-                .map(|a| {
-                    let i = a.get_info();
-                    format!("{} ({:?}/{:?})", i.name, i.device_type, i.backend)
-                })
-                .collect();
-            Err(format!(
-                "未找到兼容窗口表面的图形适配器 (共枚举到 {} 个: [{}])",
-                adapters.len(),
-                summary.join(", ")
-            ))
-        }
-    }));
-
-    setup.device_descriptor = Arc::new(|adapter| {
-        let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-        wgpu::DeviceDescriptor {
-            label: Some("rust-mssh wgpu device"),
-            required_features: wgpu::Features::default(),
-            required_limits: limits,
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-        }
-    });
-
-    WgpuConfiguration {
-        wgpu_setup: WgpuSetup::CreateNew(setup),
-        ..Default::default()
-    }
-}
-
-fn build_native_options(renderer: eframe::Renderer) -> eframe::NativeOptions {
-    eframe::NativeOptions {
-        renderer,
-        wgpu_options: make_wgpu_config(),
-        viewport: egui::ViewportBuilder::default()
-            .with_title("rust-mssh — 轻量便携多屏 SSH 终端")
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([800.0, 520.0]),
-        ..Default::default()
-    }
-}
-
-fn run_with_renderer(
-    renderer: eframe::Renderer,
-    rt_handle: tokio::runtime::Handle,
-) -> eframe::Result<()> {
-    let options = build_native_options(renderer);
-    eframe::run_native(
-        "rust-mssh",
-        options,
-        Box::new(move |cc| {
-            configure_fonts(&cc.egui_ctx);
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(RustMsshApp::new(rt_handle)))
-        }),
-    )
-}
-
 fn main() {
     install_panic_hook();
     tracing_subscriber::fmt::init();
@@ -152,19 +57,22 @@ fn main() {
             return;
         }
     };
+    let rt_handle = rt.handle().clone();
 
-    // Prefer Wgpu (supports DX12 + Windows WARP software adapter on Windows Server / RDP),
-    // and automatically fall back to Glow (OpenGL) if Wgpu initialization fails.
-    if let Err(wgpu_err) = run_with_renderer(eframe::Renderer::Wgpu, rt.handle().clone()) {
-        tracing::warn!("Wgpu renderer failed ({wgpu_err}), falling back to Glow...");
-        if let Err(glow_err) = run_with_renderer(eframe::Renderer::Glow, rt.handle().clone()) {
-            report_fatal_error(
-                "rust-mssh 图形界面初始化失败",
-                &format!(
-                    "Wgpu (DX12/WARP软件渲染) 启动失败:\n{wgpu_err}\n\nGlow (OpenGL) 兜底启动也失败:\n{glow_err}"
-                ),
-            );
-        }
+    // Pure CPU software renderer (softbuffer -> Windows GDI), requiring ZERO GPU/DX12/OpenGL.
+    let settings = SoftwareBackendAppConfiguration::new()
+        .inner_size(Some(vec2(1280.0, 800.0)))
+        .title(Some("rust-mssh — 轻量便携多屏 SSH 终端".to_string()));
+
+    if let Err(err) = egui_software_backend::run_app_with_software_backend(settings, move |ctx| {
+        configure_fonts(&ctx);
+        ctx.set_visuals(egui::Visuals::dark());
+        RustMsshApp::new(rt_handle.clone())
+    }) {
+        report_fatal_error(
+            "rust-mssh 窗口初始化失败",
+            &format!("纯软件渲染窗口创建失败:\n{err:?}"),
+        );
     }
 }
 
