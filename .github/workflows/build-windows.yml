@@ -68,6 +68,7 @@ jobs:
           APP="dist/rust-mssh.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp target/release/rust-mssh "$APP/Contents/MacOS/rust-mssh"
+          cp assets/icon.icns "$APP/Contents/Resources/icon.icns"
           cp assets/icon.png "$APP/Contents/Resources/icon.png"
           cat << 'EOF' > "$APP/Contents/Info.plist"
           <?xml version="1.0" encoding="UTF-8"?>
@@ -81,11 +82,13 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>com.yunmuzhe.rust-mssh</string>
             <key>CFBundleVersion</key>
-            <string>0.1.0</string>
+            <string>0.2.0</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.1.0</string>
+            <string>0.2.0</string>
             <key>CFBundleExecutable</key>
             <string>rust-mssh</string>
+            <key>CFBundleIconFile</key>
+            <string>icon.icns</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>NSHighResolutionCapable</key>
@@ -93,6 +96,7 @@ jobs:
           </dict>
           </plist>
           EOF
+          codesign --force --deep --sign - "$APP"
           cd dist && zip -r rust-mssh-macos-arm64.zip rust-mssh.app
 
       - name: Upload macOS artifact

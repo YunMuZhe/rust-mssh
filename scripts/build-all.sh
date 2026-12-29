@@ -47,6 +47,7 @@ build_macos() {
 </plist>
 EOF
 
+    codesign --force --deep --sign - "$APP"
     echo "==> [macOS] Done: $ROOT_DIR/$APP"
     ls -lh "$APP/Contents/MacOS/rust-mssh"
 }
