@@ -9,10 +9,12 @@ mod ssh;
 mod terminal;
 
 use app::RustMsshApp;
-use egui::{vec2, FontData, FontDefinitions, FontFamily};
+use egui::{vec2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, IconData, Stroke};
 use egui_software_backend::SoftwareBackendAppConfiguration;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
 fn error_log_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
@@ -44,6 +46,51 @@ fn install_panic_hook() {
     }));
 }
 
+fn apply_modern_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.global_style()).clone();
+    style.spacing.button_padding = vec2(9.0, 5.0);
+    style.spacing.item_spacing = vec2(6.0, 6.0);
+    style.spacing.window_margin = egui::Margin::same(14);
+
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = Color32::from_rgb(13, 17, 23);
+    v.window_fill = Color32::from_rgb(20, 25, 35);
+    v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(45, 58, 82));
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(8);
+    v.extreme_bg_color = Color32::from_rgb(11, 15, 22);
+    v.faint_bg_color = Color32::from_rgb(22, 28, 40);
+
+    // Refined button/widget surfaces
+    v.widgets.noninteractive.bg_fill = Color32::from_rgb(20, 26, 36);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(176, 189, 210));
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+
+    v.widgets.inactive.bg_fill = Color32::from_rgb(28, 36, 50);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(28, 36, 50);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(44, 55, 74));
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(220, 228, 240));
+    v.widgets.inactive.corner_radius = CornerRadius::same(6);
+
+    v.widgets.hovered.bg_fill = Color32::from_rgb(38, 49, 68);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(38, 49, 68);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(75, 118, 195));
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.hovered.corner_radius = CornerRadius::same(6);
+
+    v.widgets.active.bg_fill = Color32::from_rgb(37, 99, 235);
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(37, 99, 235);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(96, 165, 250));
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.active.corner_radius = CornerRadius::same(6);
+
+    v.selection.bg_fill = Color32::from_rgb(37, 99, 235);
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(147, 197, 253));
+
+    style.visuals = v;
+    ctx.set_global_style(style);
+}
+
 fn main() {
     install_panic_hook();
     tracing_subscriber::fmt::init();
@@ -60,14 +107,18 @@ fn main() {
     };
     let rt_handle = rt.handle().clone();
 
-    // Pure CPU software renderer (softbuffer -> Windows GDI), requiring ZERO GPU/DX12/OpenGL.
-    let settings = SoftwareBackendAppConfiguration::new()
-        .inner_size(Some(vec2(1280.0, 800.0)))
+    let mut settings = SoftwareBackendAppConfiguration::new()
+        .inner_size(Some(vec2(1340.0, 840.0)))
         .title(Some("rust-mssh — 轻量便携多屏 SSH 终端".to_string()));
+    settings.viewport_builder = settings.viewport_builder.with_icon(Arc::new(IconData {
+        rgba: APP_ICON_RGBA.to_vec(),
+        width: 64,
+        height: 64,
+    }));
 
     if let Err(err) = egui_software_backend::run_app_with_software_backend(settings, move |ctx| {
         configure_fonts(&ctx);
-        ctx.set_visuals(egui::Visuals::dark());
+        apply_modern_theme(&ctx);
         RustMsshApp::new(rt_handle.clone())
     }) {
         report_fatal_error(

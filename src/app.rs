@@ -1,10 +1,15 @@
-use crate::config::{AppConfig, AuthMethod, HostConfig};
+use crate::config::{
+    shortcut_matches, AppConfig, AuthMethod, HostConfig, KeybindingsConfig, RightClickAction,
+};
 use crate::import_export::{export_excel_template, import_hosts_from_file};
 use crate::layout::compute_grid;
 use crate::safety::{detect_dangerous_command, is_multiline_paste};
 use crate::ssh::{spawn_ssh_session, SessionCommand, SessionEvent};
 use crate::terminal::{translate_egui_event, TerminalEmulator, TranslatedInput};
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Vec2};
+use egui::{
+    vec2, Color32, CornerRadius, Event, Frame, Key, Margin, RichText, Sense, Stroke, TextWrapMode,
+    Vec2,
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -24,6 +29,14 @@ enum PaneStatus {
     Disconnected(String),
 }
 
+enum TabCloseAction {
+    Current(usize),
+    LeftOf(usize),
+    RightOf(usize),
+    Others(usize),
+    All,
+}
+
 struct TerminalPane {
     pane_id: String,
     host_id: String,
@@ -37,7 +50,7 @@ struct TerminalPane {
 }
 
 impl TerminalPane {
-    fn new(host: &HostConfig) -> Self {
+    fn new(host: &HostConfig, init_cols: u16, init_rows: u16) -> Self {
         Self {
             pane_id: Uuid::new_v4().to_string(),
             host_id: host.id.clone(),
@@ -45,7 +58,7 @@ impl TerminalPane {
             subtitle: format!("{}@{}:{}", host.username, host.host, host.port),
             status: PaneStatus::Connecting("初始化连接...".to_string()),
             participates_in_sync: true,
-            emulator: TerminalEmulator::new(80, 24),
+            emulator: TerminalEmulator::new(init_cols, init_rows),
             cmd_tx: None,
             evt_rx: None,
         }
@@ -162,9 +175,11 @@ pub struct RustMsshApp {
     request_terminal_focus: bool,
     sync_mode: bool,
     sync_line_buffer: String,
+    last_workspace_size: Vec2,
 
     // Modals
     host_editor: Option<HostEditorState>,
+    show_settings_modal: bool,
     pending_confirm: Option<PendingConfirmation>,
 }
 
@@ -187,7 +202,9 @@ impl RustMsshApp {
             request_terminal_focus: false,
             sync_mode: false,
             sync_line_buffer: String::new(),
+            last_workspace_size: vec2(1020.0, 720.0),
             host_editor: None,
+            show_settings_modal: false,
             pending_confirm: None,
         }
     }
@@ -198,12 +215,33 @@ impl RustMsshApp {
         }
     }
 
+    /// Estimate consistent initial `(cols, rows)` for newly launched panes based on
+    /// current workspace size & target view mode, avoiding mismatched MOTD scroll offsets.
+    fn estimate_initial_terminal_size(&self, total_after_launch: usize) -> (u16, u16) {
+        let font_size = self.config.font_size;
+        let cell_w = (font_size * 0.6).max(6.0);
+        let cell_h = (font_size * 1.32).ceil();
+        let (grid_cols, grid_rows) = if self.view_mode == ViewMode::Grid {
+            compute_grid(total_after_launch.max(1))
+        } else {
+            (1, 1)
+        };
+        let pane_w = (self.last_workspace_size.x / grid_cols as f32) - 24.0;
+        let pane_h = (self.last_workspace_size.y / grid_rows as f32) - 48.0;
+        let cols = ((pane_w / cell_w).floor() as i32).clamp(40, 240) as u16;
+        let rows = ((pane_h / cell_h).floor() as i32).clamp(16, 100) as u16;
+        (cols, rows)
+    }
+
     fn launch_hosts(&mut self, host_ids: &[String], ctx: &egui::Context) {
+        let total_after = self.panes.len() + host_ids.len();
+        let (init_cols, init_rows) = self.estimate_initial_terminal_size(total_after);
+
         let mut launched = 0usize;
         let mut last_pane_id = None;
         for id in host_ids {
             if let Some(host) = self.config.hosts.iter().find(|h| &h.id == id).cloned() {
-                let mut pane = TerminalPane::new(&host);
+                let mut pane = TerminalPane::new(&host, init_cols, init_rows);
                 pane.connect(&self.rt, &self.config, ctx);
                 let pane_id = pane.pane_id.clone();
                 self.panes.push(pane);
@@ -216,6 +254,143 @@ impl RustMsshApp {
             self.zoomed_pane_id = None;
             self.request_terminal_focus = true;
             self.status_toast = Some(format!("已打开 {launched} 个终端"));
+        }
+    }
+
+    fn copy_text_to_clipboard(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_string())) {
+            Ok(()) => {
+                let char_count = text.chars().count();
+                self.status_toast = Some(format!("已复制 {char_count} 个字符到剪贴板"));
+            }
+            Err(err) => {
+                self.status_toast = Some(format!("复制失败: {err}"));
+            }
+        }
+    }
+
+    fn read_clipboard_text(&mut self) -> Option<String> {
+        match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+            Ok(text) if !text.is_empty() => Some(text.replace("\r\n", "\n")),
+            Ok(_) => None,
+            Err(err) => {
+                self.status_toast = Some(format!("读取剪贴板失败: {err}"));
+                None
+            }
+        }
+    }
+
+    fn trigger_paste(&mut self, text: String) {
+        let sync_active = self.is_sync_effective();
+        let target_count = if sync_active {
+            self.panes.iter().filter(|p| p.participates_in_sync).count()
+        } else {
+            1
+        };
+        if self.config.confirm_multiline_paste && is_multiline_paste(&text) {
+            self.pending_confirm = Some(PendingConfirmation::MultilinePaste {
+                text,
+                target_count,
+                is_sync: sync_active,
+            });
+        } else {
+            if sync_active {
+                self.sync_line_buffer.push_str(&text);
+            }
+            self.send_bytes_to_targets(text.as_bytes(), None);
+        }
+    }
+
+    fn copy_focused_selection(&mut self, clear_after: bool) -> bool {
+        let Some(fid) = self.focused_pane_id.clone() else {
+            return false;
+        };
+        let selected = self
+            .panes
+            .iter_mut()
+            .find(|p| p.pane_id == fid)
+            .and_then(|p| {
+                let txt = p.emulator.selected_text();
+                if clear_after && txt.is_some() {
+                    p.emulator.clear_selection();
+                }
+                txt
+            });
+
+        if let Some(text) = selected {
+            self.copy_text_to_clipboard(&text);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cycle_tab(&mut self, delta: isize) {
+        if self.panes.len() <= 1 {
+            return;
+        }
+        let cur = self
+            .focused_pane_id
+            .as_ref()
+            .and_then(|fid| self.panes.iter().position(|p| &p.pane_id == fid))
+            .unwrap_or(0);
+        let len = self.panes.len() as isize;
+        let next = ((cur as isize + delta).rem_euclid(len)) as usize;
+        self.focused_pane_id = Some(self.panes[next].pane_id.clone());
+        if self.zoomed_pane_id.is_some() {
+            self.zoomed_pane_id = Some(self.panes[next].pane_id.clone());
+        }
+        self.request_terminal_focus = true;
+    }
+
+    fn apply_tab_close_action(&mut self, action: TabCloseAction) {
+        let indices_to_close: Vec<usize> = match action {
+            TabCloseAction::Current(idx) => {
+                if idx < self.panes.len() {
+                    vec![idx]
+                } else {
+                    vec![]
+                }
+            }
+            TabCloseAction::LeftOf(idx) => (0..idx.min(self.panes.len())).collect(),
+            TabCloseAction::RightOf(idx) => ((idx + 1).min(self.panes.len())..self.panes.len()).collect(),
+            TabCloseAction::Others(idx) => (0..self.panes.len()).filter(|&i| i != idx).collect(),
+            TabCloseAction::All => (0..self.panes.len()).collect(),
+        };
+
+        if indices_to_close.is_empty() {
+            return;
+        }
+
+        // Disconnect and remove in reverse index order
+        for &idx in indices_to_close.iter().rev() {
+            if idx < self.panes.len() {
+                self.panes[idx].disconnect();
+                self.panes.remove(idx);
+            }
+        }
+
+        // Repair focus / zoom / sync states
+        if self.focused_pane_id.as_ref().map_or(true, |fid| {
+            !self.panes.iter().any(|p| &p.pane_id == fid)
+        }) {
+            self.focused_pane_id = self.panes.first().map(|p| p.pane_id.clone());
+        }
+        if self.zoomed_pane_id.as_ref().map_or(false, |zid| {
+            !self.panes.iter().any(|p| &p.pane_id == zid)
+        }) {
+            self.zoomed_pane_id = None;
+        }
+        if self.panes.len() <= 1 {
+            self.sync_mode = false;
+        }
+        if self.panes.is_empty() {
+            self.view_mode = ViewMode::Tabs;
+        } else {
+            self.request_terminal_focus = true;
         }
     }
 
@@ -249,7 +424,11 @@ impl RustMsshApp {
                         summary.added, summary.updated
                     );
                     if !summary.warnings.is_empty() {
-                        msg.push_str(&format!("（{} 条提示：{}）", summary.warnings.len(), summary.warnings[0]));
+                        msg.push_str(&format!(
+                            "（{} 条提示：{}）",
+                            summary.warnings.len(),
+                            summary.warnings[0]
+                        ));
                     }
                     self.status_toast = Some(msg);
                 }
@@ -286,8 +465,13 @@ impl RustMsshApp {
         }
     }
 
+    /// Process global app shortcuts & terminal keyboard input.
     fn handle_terminal_input(&mut self, ctx: &egui::Context) {
-        if self.host_editor.is_some() || self.pending_confirm.is_some() || self.panes.is_empty() {
+        if self.host_editor.is_some()
+            || self.show_settings_modal
+            || self.pending_confirm.is_some()
+            || self.panes.is_empty()
+        {
             return;
         }
 
@@ -297,18 +481,111 @@ impl RustMsshApp {
             .map(|pid| ctx.memory(|m| m.has_focus(terminal_focus_id(pid))))
             .unwrap_or(false);
 
-        if !terminal_has_focus {
-            return;
-        }
-
+        let events: Vec<Event> = ctx.input(|i| i.events.clone());
+        let kb = self.config.keybindings.clone();
         let sync_active = self.is_sync_effective();
-        let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+
         for ev in events {
+            // 1. Check global app shortcuts first (work even if focus is slightly off, unless a TextEdit is active)
+            if let Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = ev
+            {
+                let text_edit_active = !terminal_has_focus && ctx.egui_wants_keyboard_input();
+                if !text_edit_active {
+                    if shortcut_matches(&kb.next_tab, key, modifiers) {
+                        self.cycle_tab(1);
+                        continue;
+                    }
+                    if shortcut_matches(&kb.prev_tab, key, modifiers) {
+                        self.cycle_tab(-1);
+                        continue;
+                    }
+                    if shortcut_matches(&kb.close_tab, key, modifiers) {
+                        if let Some(fid) = &self.focused_pane_id {
+                            if let Some(idx) = self.panes.iter().position(|p| &p.pane_id == fid) {
+                                self.apply_tab_close_action(TabCloseAction::Current(idx));
+                            }
+                        }
+                        continue;
+                    }
+                    if shortcut_matches(&kb.toggle_grid, key, modifiers) {
+                        self.toggle_view_mode();
+                        continue;
+                    }
+                    if shortcut_matches(&kb.toggle_sync, key, modifiers)
+                        && self.view_mode == ViewMode::Grid
+                        && self.panes.len() > 1
+                    {
+                        self.sync_mode = !self.sync_mode;
+                        self.sync_line_buffer.clear();
+                        self.request_terminal_focus = true;
+                        continue;
+                    }
+                    if shortcut_matches(&kb.toggle_zoom, key, modifiers)
+                        && self.view_mode == ViewMode::Grid
+                    {
+                        if self.zoomed_pane_id.is_some() {
+                            self.zoomed_pane_id = None;
+                        } else {
+                            self.zoomed_pane_id = self.focused_pane_id.clone();
+                        }
+                        self.request_terminal_focus = true;
+                        continue;
+                    }
+                    if shortcut_matches(&kb.font_increase, key, modifiers) {
+                        self.config.font_size = (self.config.font_size + 1.0).min(24.0);
+                        self.save_config();
+                        continue;
+                    }
+                    if shortcut_matches(&kb.font_decrease, key, modifiers) {
+                        self.config.font_size = (self.config.font_size - 1.0).max(10.0);
+                        self.save_config();
+                        continue;
+                    }
+                    // Copy shortcut (custom + standard Ctrl+Insert)
+                    if shortcut_matches(&kb.copy, key, modifiers)
+                        || (key == Key::Insert && (modifiers.ctrl || modifiers.command) && !modifiers.shift)
+                    {
+                        self.copy_focused_selection(false);
+                        continue;
+                    }
+                    // Paste shortcut (custom + standard Shift+Insert)
+                    if shortcut_matches(&kb.paste, key, modifiers)
+                        || (key == Key::Insert && modifiers.shift && !modifiers.ctrl)
+                    {
+                        if let Some(text) = self.read_clipboard_text() {
+                            self.trigger_paste(text);
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if !terminal_has_focus {
+                continue;
+            }
+
+            // 2. Translate regular terminal input
             let Some(translated) = translate_egui_event(&ev) else {
                 continue;
             };
 
             match translated {
+                TranslatedInput::CopyOrInterrupt => {
+                    if self.config.ctrl_c_copies_when_selected
+                        && self.copy_focused_selection(true)
+                    {
+                        continue;
+                    }
+                    if sync_active {
+                        self.sync_line_buffer.clear();
+                    }
+                    self.send_bytes_to_targets(&[0x03], None);
+                }
                 TranslatedInput::Bytes(bytes) => {
                     if sync_active {
                         update_line_buffer(&mut self.sync_line_buffer, &bytes);
@@ -336,122 +613,159 @@ impl RustMsshApp {
                     self.send_bytes_to_targets(b"\r", None);
                 }
                 TranslatedInput::Paste(text) => {
-                    let target_count = if sync_active {
-                        self.panes.iter().filter(|p| p.participates_in_sync).count()
-                    } else {
-                        1
-                    };
-                    if self.config.confirm_multiline_paste && is_multiline_paste(&text) {
-                        self.pending_confirm = Some(PendingConfirmation::MultilinePaste {
-                            text,
-                            target_count,
-                            is_sync: sync_active,
-                        });
-                    } else {
-                        if sync_active {
-                            self.sync_line_buffer.push_str(&text);
-                        }
-                        self.send_bytes_to_targets(text.as_bytes(), None);
-                    }
+                    self.trigger_paste(text);
                 }
+            }
+        }
+    }
+
+    fn toggle_view_mode(&mut self) {
+        match self.view_mode {
+            ViewMode::Tabs => {
+                self.view_mode = ViewMode::Grid;
+                self.zoomed_pane_id = None;
+                self.request_terminal_focus = true;
+            }
+            ViewMode::Grid => {
+                self.view_mode = ViewMode::Tabs;
+                self.sync_mode = false;
+                self.sync_line_buffer.clear();
+                self.zoomed_pane_id = None;
+                self.request_terminal_focus = true;
             }
         }
     }
 
     fn render_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let sync_active = self.is_sync_effective();
-        let sync_bar_bg = if sync_active {
-            Color32::from_rgb(110, 22, 28)
+        let top_bg = if sync_active {
+            Color32::from_rgb(100, 20, 28)
         } else {
-            Color32::from_rgb(26, 30, 38)
+            Color32::from_rgb(18, 23, 33)
         };
 
         egui::Panel::top("top_toolbar")
             .frame(
                 Frame::NONE
-                    .fill(sync_bar_bg)
-                    .inner_margin(Margin::symmetric(10, 6)),
+                    .fill(top_bg)
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(33, 42, 58)))
+                    .inner_margin(Margin::symmetric(12, 8)),
             )
             .show_inside(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button(if self.show_sidebar {
-                            "◀ 隐藏主机栏"
-                        } else {
-                            "▶ 主机栏"
-                        })
-                        .clicked()
-                    {
+                ui.horizontal(|ui| {
+                    // Sidebar toggle
+                    let side_btn = egui::Button::new(
+                        RichText::new(if self.show_sidebar { "隐藏主机栏" } else { "显示主机栏" })
+                            .size(12.5),
+                    );
+                    if ui.add(side_btn).clicked() {
                         self.show_sidebar = !self.show_sidebar;
                     }
 
-                    ui.separator();
+                    ui.add_space(6.0);
 
-                    // Clear, intuitive View Mode toggle: Tabs <-> Multi-Screen Grid
-                    let mode_btn = match self.view_mode {
-                        ViewMode::Tabs => egui::Button::new(
-                            RichText::new(format!("⊞ 一屏多窗口 ({})", self.panes.len()))
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(if self.panes.len() >= 2 {
-                            Color32::from_rgb(37, 99, 235)
-                        } else {
-                            Color32::from_rgb(55, 65, 81)
-                        }),
-                        ViewMode::Grid => egui::Button::new(
-                            RichText::new("❐ 切回标签页")
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgb(16, 124, 65)),
-                    };
+                    // Modern segmented control: Tabs | Multi-Screen Grid
+                    Frame::NONE
+                        .fill(Color32::from_rgb(12, 16, 24))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(40, 50, 70)))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::same(2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
 
-                    if ui
-                        .add_enabled(!self.panes.is_empty(), mode_btn)
-                        .on_hover_text("在「顶部标签页单屏」和「所有终端一屏平铺」之间一键切换")
-                        .clicked()
-                    {
-                        match self.view_mode {
-                            ViewMode::Tabs => {
-                                self.view_mode = ViewMode::Grid;
-                                self.zoomed_pane_id = None;
-                                self.request_terminal_focus = true;
-                            }
-                            ViewMode::Grid => {
-                                self.view_mode = ViewMode::Tabs;
-                                // Auto-disable sync when leaving Grid mode to prevent blind broadcasts
-                                self.sync_mode = false;
-                                self.sync_line_buffer.clear();
-                                self.zoomed_pane_id = None;
-                                self.request_terminal_focus = true;
-                            }
-                        }
-                    }
+                                let tabs_active = self.view_mode == ViewMode::Tabs;
+                                let tabs_btn = egui::Button::new(
+                                    RichText::new("标签页")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(if tabs_active {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgb(148, 163, 184)
+                                        }),
+                                )
+                                .fill(if tabs_active {
+                                    Color32::from_rgb(37, 99, 235)
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::NONE);
 
-                    // Sync Input toggle (available in Grid mode with >= 2 panes)
+                                if ui.add(tabs_btn).clicked() && !tabs_active {
+                                    self.toggle_view_mode();
+                                }
+
+                                let grid_active = self.view_mode == ViewMode::Grid;
+                                let grid_label = if self.panes.is_empty() {
+                                    "一屏多窗口".to_string()
+                                } else {
+                                    format!("一屏多窗口 ({})", self.panes.len())
+                                };
+                                let grid_btn = egui::Button::new(
+                                    RichText::new(grid_label)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(if grid_active {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgb(148, 163, 184)
+                                        }),
+                                )
+                                .fill(if grid_active {
+                                    Color32::from_rgb(37, 99, 235)
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::NONE);
+
+                                if ui
+                                    .add_enabled(!self.panes.is_empty(), grid_btn)
+                                    .on_hover_text(format!(
+                                        "一键将所有已打开的终端平铺在同一屏 ({})",
+                                        self.config.keybindings.toggle_grid
+                                    ))
+                                    .clicked()
+                                    && !grid_active
+                                {
+                                    self.toggle_view_mode();
+                                }
+                            });
+                        });
+
+                    // Sync Input pill (in Grid mode with >= 2 panes)
                     if self.view_mode == ViewMode::Grid && self.panes.len() > 1 {
-                        ui.separator();
+                        ui.add_space(6.0);
                         let sync_targets =
                             self.panes.iter().filter(|p| p.participates_in_sync).count();
                         let sync_btn = if self.sync_mode {
                             egui::Button::new(
                                 RichText::new(format!(
-                                    "🔴 同步输入中 ({sync_targets} 台) — 点击关闭"
+                                    "● 同步输入中 ({sync_targets} 台) — 点击关闭"
                                 ))
+                                .size(12.5)
                                 .strong()
                                 .color(Color32::WHITE),
                             )
                             .fill(Color32::from_rgb(220, 38, 38))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(248, 113, 113)))
                         } else {
                             egui::Button::new(
-                                RichText::new("🟢 单屏操作 — 点击开启同步输入")
-                                    .color(Color32::from_rgb(220, 230, 240)),
+                                RichText::new("○ 单屏操作 — 开启同步输入")
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(203, 213, 225)),
                             )
-                            .fill(Color32::from_rgb(45, 55, 72))
+                            .fill(Color32::from_rgb(30, 41, 59))
                         };
 
-                        if ui.add(sync_btn).clicked() {
+                        if ui
+                            .add(sync_btn)
+                            .on_hover_text(format!(
+                                "快捷键: {}",
+                                self.config.keybindings.toggle_sync
+                            ))
+                            .clicked()
+                        {
                             self.sync_mode = !self.sync_mode;
                             self.sync_line_buffer.clear();
                             self.request_terminal_focus = true;
@@ -461,59 +775,66 @@ impl RustMsshApp {
                     if self.view_mode == ViewMode::Grid && self.zoomed_pane_id.is_some() {
                         if ui
                             .button(
-                                RichText::new("⤡ 还原多屏网格")
+                                RichText::new("还原多屏网格")
+                                    .size(12.5)
                                     .strong()
                                     .color(Color32::from_rgb(250, 204, 21)),
                             )
                             .clicked()
                         {
                             self.zoomed_pane_id = None;
+                            self.request_terminal_focus = true;
                         }
                     }
 
+                    // Right action rail
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(!self.panes.is_empty(), egui::Button::new("全部关闭"))
+                            .button(RichText::new("设置").size(12.5))
+                            .on_hover_text("配置复制粘贴逻辑与自定义快捷键")
                             .clicked()
                         {
-                            for p in &mut self.panes {
-                                p.disconnect();
-                            }
-                            self.panes.clear();
-                            self.focused_pane_id = None;
-                            self.zoomed_pane_id = None;
-                            self.sync_mode = false;
-                            self.view_mode = ViewMode::Tabs;
+                            self.show_settings_modal = true;
                         }
 
                         if ui
-                            .add_enabled(!self.panes.is_empty(), egui::Button::new("全部重连"))
+                            .add_enabled(
+                                !self.panes.is_empty(),
+                                egui::Button::new(RichText::new("全部关闭").size(12.5)),
+                            )
+                            .clicked()
+                        {
+                            self.apply_tab_close_action(TabCloseAction::All);
+                        }
+
+                        if ui
+                            .add_enabled(
+                                !self.panes.is_empty(),
+                                egui::Button::new(RichText::new("全部重连").size(12.5)),
+                            )
                             .clicked()
                         {
                             for p in &mut self.panes {
                                 p.connect(&self.rt, &self.config, ctx);
                             }
+                            self.request_terminal_focus = true;
                         }
 
-                        ui.separator();
+                        ui.add_space(4.0);
 
-                        if ui.button("A+").clicked() {
+                        if ui.button(RichText::new("A+").size(12.0)).clicked() {
                             self.config.font_size = (self.config.font_size + 1.0).min(24.0);
                             self.save_config();
                         }
-                        if ui.button("A-").clicked() {
+                        ui.label(
+                            RichText::new(format!("{:.0}px", self.config.font_size))
+                                .size(12.0)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                        if ui.button(RichText::new("A-").size(12.0)).clicked() {
                             self.config.font_size = (self.config.font_size - 1.0).max(10.0);
                             self.save_config();
                         }
-                        ui.label(
-                            RichText::new(format!(
-                                "终端: {} | 字号 {:.0}",
-                                self.panes.len(),
-                                self.config.font_size
-                            ))
-                            .small()
-                            .color(Color32::from_rgb(180, 190, 205)),
-                        );
                     });
                 });
             });
@@ -526,19 +847,34 @@ impl RustMsshApp {
 
         egui::Panel::left("host_sidebar")
             .resizable(true)
-            .default_size(270.0)
-            .min_size(220.0)
+            .default_size(275.0)
+            .min_size(230.0)
             .max_size(420.0)
             .frame(
                 Frame::NONE
-                    .fill(Color32::from_rgb(22, 25, 33))
-                    .inner_margin(Margin::same(10)),
+                    .fill(Color32::from_rgb(17, 22, 31))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 41, 55)))
+                    .inner_margin(Margin::same(12)),
             )
             .show_inside(ui, |ui| {
+                // Header row
                 ui.horizontal(|ui| {
-                    ui.heading(RichText::new("主机管理").color(Color32::WHITE));
+                    ui.label(
+                        RichText::new("主机管理")
+                            .size(15.5)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("+ 新建").clicked() {
+                        let new_btn = egui::Button::new(
+                            RichText::new("+ 新建主机")
+                                .size(12.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(37, 99, 235))
+                        .stroke(Stroke::NONE);
+                        if ui.add(new_btn).clicked() {
                             self.host_editor = Some(HostEditorState {
                                 is_new: true,
                                 draft: HostConfig::new_empty(),
@@ -548,41 +884,43 @@ impl RustMsshApp {
                     });
                 });
 
-                ui.add_space(6.0);
-                // Batch import / template export buttons
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("📥 批量导入")
-                        .on_hover_text("支持 Excel (.xlsx/.xls) 或 CSV，密码可含英文逗号")
+                ui.add_space(8.0);
+
+                // Batch import & template row (equal width)
+                ui.columns(2, |cols| {
+                    if cols[0]
+                        .add_sized(
+                            vec2(cols[0].available_width(), 26.0),
+                            egui::Button::new(RichText::new("批量导入").size(12.0)),
+                        )
+                        .on_hover_text("支持 Excel (.xlsx/.xls) 或 CSV，密码支持英文逗号")
                         .clicked()
                     {
                         self.handle_import_hosts();
                     }
-                    if ui
-                        .button("📄 导出模板")
-                        .on_hover_text("导出标准 Excel (.xlsx) 示例模板，填好后一键导入")
+                    if cols[1]
+                        .add_sized(
+                            vec2(cols[1].available_width(), 26.0),
+                            egui::Button::new(RichText::new("导出模板").size(12.0)),
+                        )
+                        .on_hover_text("导出标准 Excel (.xlsx) 示例模板")
                         .clicked()
                     {
                         self.handle_export_template();
                     }
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
+
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search_query)
-                        .hint_text("搜索名称 / IP / 分组...")
+                        .hint_text("搜索主机名称 / IP / 分组...")
                         .desired_width(f32::INFINITY),
                 );
-                ui.add_space(4.0);
 
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.config.confirm_dangerous_sync_cmd, "同步高危拦截")
-                        .on_hover_text("同步模式下拦截 rm -rf / reboot / shutdown 等高危命令");
-                    ui.checkbox(&mut self.config.confirm_multiline_paste, "多行粘贴确认")
-                        .on_hover_text("粘贴包含换行符的文本前弹窗确认");
-                });
-
+                ui.add_space(6.0);
                 ui.separator();
+                ui.add_space(4.0);
 
                 // Group hosts by group name
                 let query = self.search_query.trim().to_lowercase();
@@ -613,10 +951,13 @@ impl RustMsshApp {
                     .id_salt("host_list_scroll")
                     .show(ui, |ui| {
                         if grouped.is_empty() {
-                            ui.add_space(16.0);
+                            ui.add_space(20.0);
                             ui.label(
-                                RichText::new("暂无主机。\n可点「+ 新建」或「导出模板」填写 Excel 后「批量导入」。")
-                                    .color(Color32::GRAY),
+                                RichText::new(
+                                    "暂无主机。\n可点右上角「+ 新建主机」，或先点「导出模板」填写 Excel 后「批量导入」。",
+                                )
+                                .size(12.5)
+                                .color(Color32::from_rgb(130, 145, 168)),
                             );
                         }
 
@@ -626,81 +967,137 @@ impl RustMsshApp {
 
                             egui::CollapsingHeader::new(
                                 RichText::new(format!("{group_name} ({})", hosts.len()))
+                                    .size(13.0)
                                     .strong()
-                                    .color(Color32::from_rgb(160, 195, 255)),
+                                    .color(Color32::from_rgb(147, 197, 253)),
                             )
                             .default_open(true)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    let open_grp_btn = egui::Button::new(
+                                        RichText::new("打开本组全部")
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(191, 219, 254)),
+                                    )
+                                    .fill(Color32::from_rgb(26, 40, 66));
                                     if ui
-                                        .small_button("▶ 打开本组全部")
-                                        .on_hover_text("一键打开该分组下所有主机")
+                                        .add(open_grp_btn)
+                                        .on_hover_text("一键连接该分组下的所有主机")
                                         .clicked()
                                     {
                                         group_connect = Some(group_ids.clone());
                                     }
                                 });
+                                ui.add_space(3.0);
 
                                 for host in hosts {
-                                    ui.add_space(2.0);
                                     let jump_tag = if host.jump_host_id.is_some() {
                                         " [跳]"
                                     } else {
                                         ""
                                     };
+                                    let display_text =
+                                        format!("{}{}", host.display_label(), jump_tag);
+                                    let hover_tip = format!(
+                                        "{}@{}:{}\n路径: {}\n双击直接连接",
+                                        host.username,
+                                        host.host,
+                                        host.port,
+                                        self.config.format_jump_path(&host.id)
+                                    );
 
-                                    ui.horizontal(|ui| {
-                                        let label_resp = ui
-                                            .selectable_label(
-                                                false,
-                                                RichText::new(format!(
-                                                    "{}{}",
-                                                    host.display_label(),
-                                                    jump_tag
-                                                ))
-                                                .color(Color32::from_rgb(226, 232, 240)),
-                                            )
-                                            .on_hover_text(format!(
-                                                "{}@{}:{}\n路径: {}\n双击打开",
-                                                host.username,
-                                                host.host,
-                                                host.port,
-                                                self.config.format_jump_path(&host.id)
-                                            ));
+                                    // Fixed-width truncated label + right action rail (zero overlap!)
+                                    Frame::NONE
+                                        .fill(Color32::from_rgb(22, 29, 41))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::symmetric(6, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let actions_w = 68.0;
+                                                let name_w =
+                                                    (ui.available_width() - actions_w).max(60.0);
 
-                                        if label_resp.double_clicked() {
-                                            single_connect = Some(host.id.clone());
-                                        }
+                                                ui.allocate_ui_with_layout(
+                                                    vec2(name_w, 20.0),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.style_mut().wrap_mode =
+                                                            Some(TextWrapMode::Truncate);
+                                                        let lbl = ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&display_text)
+                                                                        .size(12.5)
+                                                                        .color(Color32::from_rgb(
+                                                                            226, 232, 240,
+                                                                        )),
+                                                                )
+                                                                .sense(Sense::click()),
+                                                            )
+                                                            .on_hover_text(&hover_tip);
+                                                        if lbl.double_clicked() {
+                                                            single_connect = Some(host.id.clone());
+                                                        }
+                                                    },
+                                                );
 
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .small_button("×")
-                                                    .on_hover_text("删除")
-                                                    .clicked()
-                                                {
-                                                    delete_target = Some(host.id.clone());
-                                                }
-                                                if ui
-                                                    .small_button("✎")
-                                                    .on_hover_text("编辑")
-                                                    .clicked()
-                                                {
-                                                    edit_target = Some(host.clone());
-                                                }
-                                                if ui
-                                                    .small_button("▶")
-                                                    .on_hover_text("打开此主机")
-                                                    .clicked()
-                                                {
-                                                    single_connect = Some(host.id.clone());
-                                                }
-                                            },
-                                        );
-                                    });
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing =
+                                                            vec2(3.0, 0.0);
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("×").size(11.0),
+                                                                )
+                                                                .min_size(vec2(18.0, 18.0)),
+                                                            )
+                                                            .on_hover_text("删除主机")
+                                                            .clicked()
+                                                        {
+                                                            delete_target = Some(host.id.clone());
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("改").size(10.5),
+                                                                )
+                                                                .min_size(vec2(20.0, 18.0)),
+                                                            )
+                                                            .on_hover_text("编辑主机")
+                                                            .clicked()
+                                                        {
+                                                            edit_target = Some(host.clone());
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("连")
+                                                                        .size(10.5)
+                                                                        .color(Color32::from_rgb(
+                                                                            134, 239, 172,
+                                                                        )),
+                                                                )
+                                                                .min_size(vec2(20.0, 18.0)),
+                                                            )
+                                                            .on_hover_text("打开连接")
+                                                            .clicked()
+                                                        {
+                                                            single_connect = Some(host.id.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(3.0);
                                 }
                             });
+                            ui.add_space(4.0);
                         }
                     });
 
@@ -732,7 +1129,7 @@ impl RustMsshApp {
     fn render_terminal_workspace(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let sync_active = self.is_sync_effective();
         let outer_stroke = if sync_active {
-            Stroke::new(3.0_f32, Color32::from_rgb(239, 68, 68))
+            Stroke::new(2.5_f32, Color32::from_rgb(239, 68, 68))
         } else {
             Stroke::NONE
         };
@@ -740,40 +1137,65 @@ impl RustMsshApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::NONE
-                    .fill(Color32::from_rgb(12, 14, 19))
+                    .fill(Color32::from_rgb(10, 13, 19))
                     .stroke(outer_stroke)
-                    .inner_margin(Margin::same(6)),
+                    .inner_margin(Margin::same(8)),
             )
             .show_inside(ui, |ui| {
+                self.last_workspace_size = ui.available_size();
+
                 if self.panes.is_empty() {
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
-                            ui.add_space(60.0);
-                            ui.heading(
-                                RichText::new("rust-mssh 多屏 SSH 终端")
-                                    .size(22.0)
-                                    .color(Color32::from_rgb(210, 220, 235)),
-                            );
-                            ui.add_space(10.0);
+                            ui.add_space(70.0);
                             ui.label(
-                                RichText::new(
-                                    "1. 左侧「+ 新建」或「导出模板 → 批量导入」添加主机（支持密码 / 私钥 / 多级跳板机）\n\
-                                     2. 双击主机或点「打开本组全部」，默认在顶部 Tab 标签页切换\n\
-                                     3. 需要同时看/操作多台时，点左上角「⊞ 一屏多窗口」即可一键平铺并开启同步输入",
-                                )
-                                .color(Color32::from_rgb(148, 163, 184)),
+                                RichText::new("rust-mssh")
+                                    .size(28.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(147, 197, 253)),
                             );
-                            ui.add_space(16.0);
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("轻量、便携、零依赖的多屏 SSH 终端")
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                            ui.add_space(18.0);
+                            Frame::NONE
+                                .fill(Color32::from_rgb(17, 22, 31))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(35, 45, 65)))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(18))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(480.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "1. 左侧点击「+ 新建主机」或「导出模板 -> 批量导入」录入服务器\n\
+                                             2. 双击主机或点「打开本组全部」，默认顶部标签页切换（支持 Ctrl+Tab）\n\
+                                             3. 需要同屏查看/群控时，点击顶部「一屏多窗口」一键平铺并开启同步\n\
+                                             4. 终端支持鼠标拖拽选区复制、右键菜单/智能粘贴，右上角「设置」可自定义快捷键",
+                                        )
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(203, 213, 225)),
+                                    );
+                                });
+                            ui.add_space(18.0);
                             ui.horizontal(|ui| {
-                                ui.add_space(ui.available_width() * 0.35);
-                                if ui.button("+ 新建主机").clicked() {
+                                ui.add_space((ui.available_width() - 240.0).max(0.0) * 0.5);
+                                let add_btn = egui::Button::new(
+                                    RichText::new("+ 新建主机")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(37, 99, 235));
+                                if ui.add(add_btn).clicked() {
                                     self.host_editor = Some(HostEditorState {
                                         is_new: true,
                                         draft: HostConfig::new_empty(),
                                         error_msg: None,
                                     });
                                 }
-                                if ui.button("📥 从 Excel 批量导入").clicked() {
+                                if ui.button("从 Excel 批量导入").clicked() {
                                     self.handle_import_hosts();
                                 }
                             });
@@ -782,82 +1204,217 @@ impl RustMsshApp {
                     return;
                 }
 
-                // Ensure focused_pane_id always points to an existing pane
                 if self.focused_pane_id.as_ref().map_or(true, |fid| {
                     !self.panes.iter().any(|p| &p.pane_id == fid)
                 }) {
                     self.focused_pane_id = self.panes.first().map(|p| p.pane_id.clone());
                 }
 
-                let mut close_idx: Option<usize> = None;
+                let mut tab_close_action: Option<TabCloseAction> = None;
                 let mut reconnect_idx: Option<usize> = None;
                 let mut toggle_zoom_id: Option<String> = None;
+                let mut pending_copy_text: Option<String> = None;
+                let mut pending_paste_trigger = false;
+                let mut pending_clear_pane: Option<usize> = None;
+                let mut pending_interrupt_pane: Option<usize> = None;
 
-                // Top Tab Bar in Tabs mode
+                // Sleek Top Tab Bar in Tabs mode (with Right-Click context menu!)
                 if self.view_mode == ViewMode::Tabs {
                     Frame::NONE
-                        .fill(Color32::from_rgb(20, 24, 32))
-                        .inner_margin(Margin::symmetric(4, 3))
+                        .fill(Color32::from_rgb(16, 20, 29))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 38, 54)))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(5, 4))
                         .show(ui, |ui| {
                             egui::ScrollArea::horizontal()
                                 .id_salt("terminal_tabs_scroll")
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                                        let pane_count = self.panes.len();
                                         for (idx, pane) in self.panes.iter().enumerate() {
                                             let is_active = self.focused_pane_id.as_deref()
                                                 == Some(pane.pane_id.as_str());
                                             let tab_bg = if is_active {
-                                                Color32::from_rgb(37, 52, 82)
+                                                Color32::from_rgb(31, 46, 74)
                                             } else {
-                                                Color32::from_rgb(28, 32, 42)
+                                                Color32::from_rgb(22, 27, 38)
+                                            };
+                                            let tab_border = if is_active {
+                                                Color32::from_rgb(59, 130, 246)
+                                            } else {
+                                                Color32::from_rgb(36, 45, 62)
                                             };
                                             let dot_color = status_dot_color(&pane.status);
 
-                                            Frame::NONE
+                                            let frame_resp = Frame::NONE
                                                 .fill(tab_bg)
-                                                .corner_radius(CornerRadius::same(4))
-                                                .inner_margin(Margin::symmetric(8, 4))
+                                                .stroke(Stroke::new(1.0_f32, tab_border))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(Margin::symmetric(9, 4))
                                                 .show(ui, |ui| {
                                                     ui.horizontal(|ui| {
                                                         ui.label(
                                                             RichText::new("●")
                                                                 .color(dot_color)
-                                                                .small(),
+                                                                .size(10.0),
                                                         );
-                                                        if ui
-                                                            .selectable_label(
-                                                                is_active,
-                                                                RichText::new(&pane.title)
-                                                                    .color(Color32::WHITE),
+                                                        let tab_lbl = ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&pane.title)
+                                                                        .size(12.5)
+                                                                        .strong()
+                                                                        .color(if is_active {
+                                                                            Color32::WHITE
+                                                                        } else {
+                                                                            Color32::from_rgb(
+                                                                                180, 192, 210,
+                                                                            )
+                                                                        }),
+                                                                )
+                                                                .sense(Sense::click()),
                                                             )
-                                                            .on_hover_text(&pane.subtitle)
-                                                            .clicked()
-                                                        {
+                                                            .on_hover_text(format!(
+                                                                "{}\n右键标签可批量关闭",
+                                                                pane.subtitle
+                                                            ));
+                                                        if tab_lbl.clicked() {
                                                             self.focused_pane_id =
                                                                 Some(pane.pane_id.clone());
                                                             self.request_terminal_focus = true;
                                                         }
+
+                                                        tab_lbl.context_menu(|ui| {
+                                                            if ui.button("关闭当前标签").clicked() {
+                                                                tab_close_action = Some(
+                                                                    TabCloseAction::Current(idx),
+                                                                );
+                                                                ui.close();
+                                                            }
+                                                            if ui
+                                                                .add_enabled(
+                                                                    idx > 0,
+                                                                    egui::Button::new("关闭左侧标签"),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                tab_close_action = Some(
+                                                                    TabCloseAction::LeftOf(idx),
+                                                                );
+                                                                ui.close();
+                                                            }
+                                                            if ui
+                                                                .add_enabled(
+                                                                    idx + 1 < pane_count,
+                                                                    egui::Button::new("关闭右侧标签"),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                tab_close_action = Some(
+                                                                    TabCloseAction::RightOf(idx),
+                                                                );
+                                                                ui.close();
+                                                            }
+                                                            if ui
+                                                                .add_enabled(
+                                                                    pane_count > 1,
+                                                                    egui::Button::new("关闭其他标签"),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                tab_close_action = Some(
+                                                                    TabCloseAction::Others(idx),
+                                                                );
+                                                                ui.close();
+                                                            }
+                                                            if ui.button("关闭所有标签").clicked() {
+                                                                tab_close_action =
+                                                                    Some(TabCloseAction::All);
+                                                                ui.close();
+                                                            }
+                                                            ui.separator();
+                                                            if ui.button("重新连接").clicked() {
+                                                                reconnect_idx = Some(idx);
+                                                                ui.close();
+                                                            }
+                                                        });
+
                                                         if ui
-                                                            .small_button("↻")
-                                                            .on_hover_text("重连")
-                                                            .clicked()
-                                                        {
-                                                            reconnect_idx = Some(idx);
-                                                        }
-                                                        if ui
-                                                            .small_button("×")
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("×")
+                                                                        .size(11.0)
+                                                                        .color(Color32::from_rgb(
+                                                                            148, 163, 184,
+                                                                        )),
+                                                                )
+                                                                .frame(false),
+                                                            )
                                                             .on_hover_text("关闭标签")
                                                             .clicked()
                                                         {
-                                                            close_idx = Some(idx);
+                                                            tab_close_action =
+                                                                Some(TabCloseAction::Current(idx));
                                                         }
                                                     });
                                                 });
+
+                                            // Also allow right-clicking the tab frame background
+                                            frame_resp.response.context_menu(|ui| {
+                                                if ui.button("关闭当前标签").clicked() {
+                                                    tab_close_action =
+                                                        Some(TabCloseAction::Current(idx));
+                                                    ui.close();
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        idx > 0,
+                                                        egui::Button::new("关闭左侧标签"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    tab_close_action =
+                                                        Some(TabCloseAction::LeftOf(idx));
+                                                    ui.close();
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        idx + 1 < pane_count,
+                                                        egui::Button::new("关闭右侧标签"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    tab_close_action =
+                                                        Some(TabCloseAction::RightOf(idx));
+                                                    ui.close();
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        pane_count > 1,
+                                                        egui::Button::new("关闭其他标签"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    tab_close_action =
+                                                        Some(TabCloseAction::Others(idx));
+                                                    ui.close();
+                                                }
+                                                if ui.button("关闭所有标签").clicked() {
+                                                    tab_close_action = Some(TabCloseAction::All);
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                                if ui.button("重新连接").clicked() {
+                                                    reconnect_idx = Some(idx);
+                                                    ui.close();
+                                                }
+                                            });
                                         }
                                     });
                                 });
                         });
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                 }
 
                 let visible_indices: Vec<usize> = match self.view_mode {
@@ -886,7 +1443,7 @@ impl RustMsshApp {
 
                 let (cols, rows) = compute_grid(visible_indices.len());
                 let avail = ui.available_size();
-                let gap = 6.0;
+                let gap = 7.0;
                 let pane_w =
                     ((avail.x - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(160.0);
                 let pane_h =
@@ -894,6 +1451,8 @@ impl RustMsshApp {
 
                 let font_size = self.config.font_size;
                 let show_pane_header = self.view_mode == ViewMode::Grid;
+                let select_to_copy = self.config.select_to_copy;
+                let right_click_action = self.config.right_click_action;
 
                 for row in 0..rows {
                     ui.horizontal(|ui| {
@@ -917,19 +1476,19 @@ impl RustMsshApp {
                             } else if is_focused {
                                 Color32::from_rgb(59, 130, 246)
                             } else {
-                                Color32::from_rgb(45, 52, 66)
+                                Color32::from_rgb(38, 48, 66)
                             };
 
                             let border_width = if is_sync_active || is_focused {
-                                2.0_f32
+                                1.8_f32
                             } else {
                                 1.0_f32
                             };
 
                             Frame::NONE
-                                .fill(Color32::from_rgb(18, 20, 26))
+                                .fill(Color32::from_rgb(13, 17, 23))
                                 .stroke(Stroke::new(border_width, border_color))
-                                .corner_radius(CornerRadius::same(4))
+                                .corner_radius(CornerRadius::same(7))
                                 .show(ui, |ui| {
                                     ui.set_min_size(Vec2::new(pane_w, pane_h));
                                     ui.set_max_size(Vec2::new(pane_w, pane_h));
@@ -940,18 +1499,18 @@ impl RustMsshApp {
                                         let mut header_used = 0.0;
                                         if show_pane_header {
                                             let header_bg = if is_sync_active {
-                                                Color32::from_rgb(75, 22, 28)
+                                                Color32::from_rgb(70, 20, 26)
                                             } else if is_focused {
-                                                Color32::from_rgb(28, 42, 68)
+                                                Color32::from_rgb(23, 35, 56)
                                             } else {
-                                                Color32::from_rgb(26, 30, 38)
+                                                Color32::from_rgb(20, 25, 34)
                                             };
 
-                                            let header_height = 24.0;
+                                            let header_height = 28.0;
                                             header_used = header_height + 4.0;
                                             Frame::NONE
                                                 .fill(header_bg)
-                                                .inner_margin(Margin::symmetric(6, 2))
+                                                .inner_margin(Margin::symmetric(8, 3))
                                                 .show(ui, |ui| {
                                                     ui.set_height(header_height);
                                                     ui.horizontal(|ui| {
@@ -964,29 +1523,47 @@ impl RustMsshApp {
                                                         ui.label(
                                                             RichText::new("●")
                                                                 .color(dot_color)
-                                                                .small(),
+                                                                .size(10.0),
                                                         )
                                                         .on_hover_text(status_tip);
 
-                                                        ui.label(
-                                                            RichText::new(&pane.title)
-                                                                .strong()
-                                                                .small()
-                                                                .color(Color32::WHITE),
-                                                        )
-                                                        .on_hover_text(&pane.subtitle);
+                                                        let title_w =
+                                                            (pane_w - 165.0).max(50.0);
+                                                        ui.allocate_ui_with_layout(
+                                                            vec2(title_w, 20.0),
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.style_mut().wrap_mode =
+                                                                    Some(TextWrapMode::Truncate);
+                                                                ui.label(
+                                                                    RichText::new(&pane.title)
+                                                                        .strong()
+                                                                        .size(12.0)
+                                                                        .color(Color32::WHITE),
+                                                                )
+                                                                .on_hover_text(&pane.subtitle);
+                                                            },
+                                                        );
 
                                                         ui.with_layout(
                                                             egui::Layout::right_to_left(
                                                                 egui::Align::Center,
                                                             ),
                                                             |ui| {
+                                                                ui.spacing_mut().item_spacing =
+                                                                    vec2(3.0, 0.0);
                                                                 if ui
                                                                     .small_button("×")
                                                                     .on_hover_text("关闭终端")
                                                                     .clicked()
                                                                 {
-                                                                    close_idx = Some(pane_idx);
+                                                                    tab_close_action = Some(
+                                                                        TabCloseAction::Current(
+                                                                            pane_idx,
+                                                                        ),
+                                                                    );
                                                                 }
                                                                 if ui
                                                                     .small_button("↻")
@@ -997,15 +1574,11 @@ impl RustMsshApp {
                                                                 }
                                                                 if ui
                                                                     .small_button(if is_zoomed {
-                                                                        "⤡"
+                                                                        "还原"
                                                                     } else {
-                                                                        "⤢"
+                                                                        "放大"
                                                                     })
-                                                                    .on_hover_text(if is_zoomed {
-                                                                        "还原多屏"
-                                                                    } else {
-                                                                        "临时全屏放大"
-                                                                    })
+                                                                    .on_hover_text("临时全屏放大/还原")
                                                                     .clicked()
                                                                 {
                                                                     toggle_zoom_id =
@@ -1013,7 +1586,8 @@ impl RustMsshApp {
                                                                 }
                                                                 ui.checkbox(
                                                                     &mut pane.participates_in_sync,
-                                                                    RichText::new("同步").small(),
+                                                                    RichText::new("同步")
+                                                                        .size(11.0),
                                                                 )
                                                                 .on_hover_text(
                                                                     "勾选后在同步输入模式下接收群发命令",
@@ -1024,7 +1598,7 @@ impl RustMsshApp {
                                                 });
                                         }
 
-                                        // Terminal canvas with dedicated focusable ID + focus lock filter
+                                        // Terminal canvas with dedicated focus + drag selection + right-click
                                         let term_size = Vec2::new(
                                             pane_w - 2.0,
                                             (pane_h - header_used - 2.0).max(60.0),
@@ -1032,9 +1606,16 @@ impl RustMsshApp {
                                         let (rect, _) =
                                             ui.allocate_exact_size(term_size, Sense::hover());
                                         let focus_id = terminal_focus_id(&pane_id);
-                                        let resp = ui.interact(rect, focus_id, Sense::click());
+                                        let resp = ui.interact(
+                                            rect,
+                                            focus_id,
+                                            Sense::click_and_drag(),
+                                        );
 
-                                        if resp.clicked() {
+                                        if resp.clicked()
+                                            || resp.drag_started()
+                                            || resp.secondary_clicked()
+                                        {
                                             self.focused_pane_id = Some(pane_id.clone());
                                             resp.request_focus();
                                         } else if is_focused && self.request_terminal_focus {
@@ -1058,9 +1639,108 @@ impl RustMsshApp {
 
                                         let is_keyboard_focused = is_focused && resp.has_focus();
 
+                                        let painter = ui.painter_at(rect);
+                                        let metrics = self.panes[pane_idx].emulator.render(
+                                            &painter,
+                                            rect,
+                                            font_size,
+                                            is_keyboard_focused,
+                                        );
+
+                                        // Mouse text selection (left-drag, double-click word, single-click clear)
+                                        if resp.double_clicked() {
+                                            if let Some(pos) = resp.interact_pointer_pos() {
+                                                let cell = metrics.pos_to_cell(pos);
+                                                self.panes[pane_idx].emulator.select_word_at(cell);
+                                                if select_to_copy {
+                                                    pending_copy_text = self.panes[pane_idx]
+                                                        .emulator
+                                                        .selected_text();
+                                                }
+                                            }
+                                        } else if resp.drag_started_by(egui::PointerButton::Primary)
+                                        {
+                                            if let Some(pos) = resp.interact_pointer_pos() {
+                                                let cell = metrics.pos_to_cell(pos);
+                                                self.panes[pane_idx].emulator.start_selection(cell);
+                                            }
+                                        } else if resp.dragged_by(egui::PointerButton::Primary) {
+                                            if let Some(pos) = resp.interact_pointer_pos() {
+                                                let cell = metrics.pos_to_cell(pos);
+                                                self.panes[pane_idx]
+                                                    .emulator
+                                                    .update_selection(cell);
+                                            }
+                                        } else if resp.drag_stopped_by(egui::PointerButton::Primary)
+                                        {
+                                            if select_to_copy {
+                                                pending_copy_text = self.panes[pane_idx]
+                                                    .emulator
+                                                    .selected_text();
+                                            }
+                                        } else if resp.clicked_by(egui::PointerButton::Primary) {
+                                            self.panes[pane_idx].emulator.clear_selection();
+                                        }
+
+                                        // Right-click behavior: SmartCopyPaste vs ContextMenu
+                                        match right_click_action {
+                                            RightClickAction::SmartCopyPaste => {
+                                                if resp.secondary_clicked() {
+                                                    if let Some(txt) = self.panes[pane_idx]
+                                                        .emulator
+                                                        .selected_text()
+                                                    {
+                                                        pending_copy_text = Some(txt);
+                                                        self.panes[pane_idx]
+                                                            .emulator
+                                                            .clear_selection();
+                                                    } else {
+                                                        pending_paste_trigger = true;
+                                                    }
+                                                }
+                                            }
+                                            RightClickAction::ContextMenu => {
+                                                let has_sel = self.panes[pane_idx]
+                                                    .emulator
+                                                    .has_non_empty_selection();
+                                                resp.context_menu(|ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            has_sel,
+                                                            egui::Button::new("复制选中文本"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        pending_copy_text = self.panes[pane_idx]
+                                                            .emulator
+                                                            .selected_text();
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("粘贴").clicked() {
+                                                        pending_paste_trigger = true;
+                                                        ui.close();
+                                                    }
+                                                    ui.separator();
+                                                    if ui.button("清屏 (Ctrl+L)").clicked() {
+                                                        pending_clear_pane = Some(pane_idx);
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("发送中断 (Ctrl+C)").clicked() {
+                                                        pending_interrupt_pane = Some(pane_idx);
+                                                        ui.close();
+                                                    }
+                                                    ui.separator();
+                                                    if ui.button("重新连接").clicked() {
+                                                        reconnect_idx = Some(pane_idx);
+                                                        ui.close();
+                                                    }
+                                                });
+                                            }
+                                        }
+
+                                        // Mouse wheel scrollback
                                         if resp.hovered() {
-                                            let scroll_y =
-                                                ctx.input(|i| i.smooth_scroll_delta.y);
+                                            let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
                                             if scroll_y.abs() > 1.0 {
                                                 let lines = (scroll_y / 20.0).round() as isize;
                                                 if lines != 0 {
@@ -1069,19 +1749,15 @@ impl RustMsshApp {
                                             }
                                         }
 
-                                        let painter = ui.painter_at(rect);
-                                        let (fit_cols, fit_rows) = self.panes[pane_idx]
-                                            .emulator
-                                            .render(&painter, rect, font_size, is_keyboard_focused);
-
+                                        // Dynamic PTY resize
                                         if self.panes[pane_idx]
                                             .emulator
-                                            .resize_if_needed(fit_cols, fit_rows)
+                                            .resize_if_needed(metrics.fit_cols, metrics.fit_rows)
                                         {
                                             if let Some(tx) = &self.panes[pane_idx].cmd_tx {
                                                 let _ = tx.send(SessionCommand::Resize {
-                                                    cols: fit_cols,
-                                                    rows: fit_rows,
+                                                    cols: metrics.fit_cols,
+                                                    rows: metrics.fit_rows,
                                                 });
                                             }
                                         }
@@ -1092,10 +1768,33 @@ impl RustMsshApp {
                     ui.add_space(gap);
                 }
 
+                // Deferred actions
+                if let Some(txt) = pending_copy_text {
+                    self.copy_text_to_clipboard(&txt);
+                }
+                if pending_paste_trigger {
+                    if let Some(text) = self.read_clipboard_text() {
+                        self.trigger_paste(text);
+                    }
+                    self.request_terminal_focus = true;
+                }
+                if let Some(idx) = pending_clear_pane {
+                    if let Some(p) = self.panes.get_mut(idx) {
+                        p.send_input(vec![0x0c]);
+                    }
+                    self.request_terminal_focus = true;
+                }
+                if let Some(idx) = pending_interrupt_pane {
+                    if let Some(p) = self.panes.get_mut(idx) {
+                        p.send_input(vec![0x03]);
+                    }
+                    self.request_terminal_focus = true;
+                }
                 if let Some(idx) = reconnect_idx {
                     if let Some(pane) = self.panes.get_mut(idx) {
                         pane.connect(&self.rt, &self.config, ctx);
                     }
+                    self.request_terminal_focus = true;
                 }
                 if let Some(zid) = toggle_zoom_id {
                     if self.zoomed_pane_id.as_deref() == Some(zid.as_str()) {
@@ -1103,27 +1802,173 @@ impl RustMsshApp {
                     } else {
                         self.zoomed_pane_id = Some(zid);
                     }
+                    self.request_terminal_focus = true;
                 }
-                if let Some(idx) = close_idx {
-                    if idx < self.panes.len() {
-                        let removed_id = self.panes[idx].pane_id.clone();
-                        self.panes[idx].disconnect();
-                        self.panes.remove(idx);
-                        if self.focused_pane_id.as_deref() == Some(removed_id.as_str()) {
-                            self.focused_pane_id = self.panes.first().map(|p| p.pane_id.clone());
-                        }
-                        if self.zoomed_pane_id.as_deref() == Some(removed_id.as_str()) {
-                            self.zoomed_pane_id = None;
-                        }
-                        if self.panes.len() <= 1 {
-                            self.sync_mode = false;
-                        }
-                        if self.panes.is_empty() {
-                            self.view_mode = ViewMode::Tabs;
-                        }
-                    }
+                if let Some(action) = tab_close_action {
+                    self.apply_tab_close_action(action);
                 }
             });
+    }
+
+    fn render_settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_settings_modal {
+            return;
+        }
+
+        let mut open = true;
+        let mut close_clicked = false;
+        let mut changed = false;
+
+        egui::Window::new("快捷键与交互设置")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(490.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("复制粘贴与鼠标交互")
+                        .strong()
+                        .size(14.0)
+                        .color(Color32::from_rgb(147, 197, 253)),
+                );
+                ui.add_space(4.0);
+
+                if ui
+                    .checkbox(
+                        &mut self.config.select_to_copy,
+                        "鼠标选中文本后自动复制（Xshell / PuTTY 风格）",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.config.ctrl_c_copies_when_selected,
+                        "有选区时 Ctrl+C 复制，无选区时发送中断信号（Windows Terminal 风格）",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.config.confirm_dangerous_sync_cmd,
+                        "同步模式高危命令拦截（rm -rf / reboot / shutdown 等）",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.config.confirm_multiline_paste,
+                        "粘贴多行文本前弹窗确认",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("终端右键行为:");
+                    if ui
+                        .radio_value(
+                            &mut self.config.right_click_action,
+                            RightClickAction::ContextMenu,
+                            "弹出右键菜单",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .radio_value(
+                            &mut self.config.right_click_action,
+                            RightClickAction::SmartCopyPaste,
+                            "有选区复制 / 无选区直接粘贴",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("自定义快捷键")
+                            .strong()
+                            .size(14.0)
+                            .color(Color32::from_rgb(147, 197, 253)),
+                    );
+                    ui.label(
+                        RichText::new("（格式如 Ctrl+Tab、Ctrl+Shift+C、Alt+Right）")
+                            .small()
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                });
+                ui.add_space(6.0);
+
+                egui::Grid::new("keybindings_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        let kb = &mut self.config.keybindings;
+                        let rows: [(&str, &mut String); 10] = [
+                            ("切换下一个标签页:", &mut kb.next_tab),
+                            ("切换上一个标签页:", &mut kb.prev_tab),
+                            ("关闭当前标签页:", &mut kb.close_tab),
+                            ("切换 标签页 / 一屏多窗口:", &mut kb.toggle_grid),
+                            ("开关同步输入（多屏模式）:", &mut kb.toggle_sync),
+                            ("临时放大 / 还原单屏:", &mut kb.toggle_zoom),
+                            ("复制选中文本（另支持 Ctrl+Insert）:", &mut kb.copy),
+                            ("粘贴（另支持 Ctrl+V / Shift+Insert）:", &mut kb.paste),
+                            ("放大终端字号:", &mut kb.font_increase),
+                            ("缩小终端字号:", &mut kb.font_decrease),
+                        ];
+                        for (label, val) in rows {
+                            ui.label(label);
+                            if ui
+                                .add(egui::TextEdit::singleline(val).desired_width(180.0))
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.end_row();
+                        }
+                    });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("恢复默认快捷键").clicked() {
+                        self.config.keybindings = KeybindingsConfig::default();
+                        changed = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let done_btn = egui::Button::new(
+                            RichText::new("完成").strong().color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(37, 99, 235));
+                        if ui.add(done_btn).clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if changed {
+            self.save_config();
+        }
+        if !open || close_clicked {
+            self.show_settings_modal = false;
+            self.request_terminal_focus = true;
+        }
     }
 
     fn render_host_editor_modal(&mut self, ctx: &egui::Context) {
@@ -1144,7 +1989,7 @@ impl RustMsshApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(430.0, 0.0))
+            .fixed_size(Vec2::new(440.0, 0.0))
             .show(ctx, |ui| {
                 egui::Grid::new("host_editor_grid")
                     .num_columns(2)
@@ -1285,9 +2130,13 @@ impl RustMsshApp {
                     ui.label(RichText::new(err).color(Color32::from_rgb(248, 113, 113)));
                 }
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui.button("保存").clicked() {
+                    let save_btn = egui::Button::new(
+                        RichText::new("保存").strong().color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(37, 99, 235));
+                    if ui.add(save_btn).clicked() {
                         if editor.draft.host.trim().is_empty() {
                             editor.error_msg = Some("主机地址不能为空".to_string());
                         } else if editor.draft.username.trim().is_empty() {
@@ -1341,7 +2190,7 @@ impl RustMsshApp {
                 reason,
                 target_count,
             } => {
-                egui::Window::new("⚠ 高危同步命令拦截")
+                egui::Window::new("高危同步命令拦截")
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1379,7 +2228,7 @@ impl RustMsshApp {
                 target_count,
                 is_sync,
             } => {
-                egui::Window::new("⚠ 多行粘贴确认")
+                egui::Window::new("多行粘贴确认")
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1409,8 +2258,11 @@ impl RustMsshApp {
 
         if let Some((bytes, force_sync)) = execute_action {
             self.send_bytes_to_targets(&bytes, force_sync);
+            self.request_terminal_focus = true;
         } else if keep {
             self.pending_confirm = Some(confirm);
+        } else {
+            self.request_terminal_focus = true;
         }
     }
 }
@@ -1432,23 +2284,24 @@ impl egui_software_backend::App for RustMsshApp {
         egui::Panel::bottom("status_footer")
             .frame(
                 Frame::NONE
-                    .fill(Color32::from_rgb(20, 23, 30))
-                    .inner_margin(Margin::symmetric(10, 3)),
+                    .fill(Color32::from_rgb(16, 20, 29))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 38, 54)))
+                    .inner_margin(Margin::symmetric(12, 4)),
             )
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     let msg = self.status_toast.as_deref().unwrap_or(
-                        "提示: 默认顶部标签页切换 | 点击左上角「一屏多窗口」平铺所有终端 | 支持 Ctrl+C 中断 / Ctrl+V 粘贴",
+                        "Ctrl+Tab 切标签 | 拖拽选中自动复制 | 右键终端复制/粘贴 | 右键标签批量关闭",
                     );
                     ui.label(
                         RichText::new(msg)
-                            .small()
+                            .size(11.5)
                             .color(Color32::from_rgb(148, 163, 184)),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("配置: {}", self.config_path.display()))
-                                .small()
+                                .size(11.0)
                                 .color(Color32::from_rgb(100, 116, 139)),
                         );
                     });
@@ -1458,6 +2311,7 @@ impl egui_software_backend::App for RustMsshApp {
         self.render_sidebar(ui, &ctx);
         self.render_terminal_workspace(ui, &ctx);
         self.render_host_editor_modal(&ctx);
+        self.render_settings_modal(&ctx);
         self.render_confirmation_modal(&ctx);
 
         self.handle_terminal_input(&ctx);
@@ -1470,9 +2324,9 @@ fn terminal_focus_id(pane_id: &str) -> egui::Id {
 
 fn status_dot_color(status: &PaneStatus) -> Color32 {
     match status {
-        PaneStatus::Connected => Color32::from_rgb(34, 197, 94),
-        PaneStatus::Connecting(_) => Color32::from_rgb(234, 179, 8),
-        PaneStatus::Error(_) => Color32::from_rgb(239, 68, 68),
+        PaneStatus::Connected => Color32::from_rgb(52, 211, 153),
+        PaneStatus::Connecting(_) => Color32::from_rgb(251, 191, 36),
+        PaneStatus::Error(_) => Color32::from_rgb(248, 113, 113),
         PaneStatus::Disconnected(_) => Color32::from_rgb(148, 163, 184),
     }
 }
@@ -1489,7 +2343,7 @@ fn status_tooltip(status: &PaneStatus) -> String {
 fn update_line_buffer(buf: &mut String, bytes: &[u8]) {
     for &b in bytes {
         match b {
-            0x03 | 0x15 => buf.clear(), // Ctrl+C or Ctrl+U clears line
+            0x03 | 0x15 => buf.clear(),
             0x7f | 0x08 => {
                 buf.pop();
             }

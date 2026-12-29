@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use directories::ProjectDirs;
+use egui::{Key, Modifiers};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -82,25 +83,203 @@ impl HostConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkspacePreset {
-    pub id: String,
-    pub name: String,
-    pub host_ids: Vec<String>,
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RightClickAction {
+    /// Show context menu (Copy / Paste / Clear / Interrupt / Reconnect)
+    #[default]
+    ContextMenu,
+    /// Xshell / PuTTY style: copy if text is selected, otherwise paste directly
+    SmartCopyPaste,
+}
+
+/// Customizable keyboard shortcut, e.g. "Ctrl+Shift+C", "Ctrl+Tab", "Alt+Right".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeybindingsConfig {
+    #[serde(default = "kb_next_tab")]
+    pub next_tab: String,
+    #[serde(default = "kb_prev_tab")]
+    pub prev_tab: String,
+    #[serde(default = "kb_close_tab")]
+    pub close_tab: String,
+    #[serde(default = "kb_toggle_grid")]
+    pub toggle_grid: String,
+    #[serde(default = "kb_toggle_sync")]
+    pub toggle_sync: String,
+    #[serde(default = "kb_toggle_zoom")]
+    pub toggle_zoom: String,
+    #[serde(default = "kb_copy")]
+    pub copy: String,
+    #[serde(default = "kb_paste")]
+    pub paste: String,
+    #[serde(default = "kb_font_inc")]
+    pub font_increase: String,
+    #[serde(default = "kb_font_dec")]
+    pub font_decrease: String,
+}
+
+fn kb_next_tab() -> String {
+    "Ctrl+Tab".to_string()
+}
+fn kb_prev_tab() -> String {
+    "Ctrl+Shift+Tab".to_string()
+}
+fn kb_close_tab() -> String {
+    "Ctrl+Shift+W".to_string()
+}
+fn kb_toggle_grid() -> String {
+    "Ctrl+Shift+G".to_string()
+}
+fn kb_toggle_sync() -> String {
+    "Ctrl+Shift+S".to_string()
+}
+fn kb_toggle_zoom() -> String {
+    "Ctrl+Shift+Z".to_string()
+}
+fn kb_copy() -> String {
+    "Ctrl+Shift+C".to_string()
+}
+fn kb_paste() -> String {
+    "Ctrl+Shift+V".to_string()
+}
+fn kb_font_inc() -> String {
+    "Ctrl+Equals".to_string()
+}
+fn kb_font_dec() -> String {
+    "Ctrl+Minus".to_string()
+}
+
+impl Default for KeybindingsConfig {
+    fn default() -> Self {
+        Self {
+            next_tab: kb_next_tab(),
+            prev_tab: kb_prev_tab(),
+            close_tab: kb_close_tab(),
+            toggle_grid: kb_toggle_grid(),
+            toggle_sync: kb_toggle_sync(),
+            toggle_zoom: kb_toggle_zoom(),
+            copy: kb_copy(),
+            paste: kb_paste(),
+            font_increase: kb_font_inc(),
+            font_decrease: kb_font_dec(),
+        }
+    }
+}
+
+/// Parse a human-readable shortcut string like "Ctrl+Shift+C" or "Ctrl+Tab"
+/// and check if it matches an `egui` key press + modifiers.
+pub fn shortcut_matches(spec: &str, key: Key, modifiers: Modifiers) -> bool {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut want_ctrl = false;
+    let mut want_shift = false;
+    let mut want_alt = false;
+    let mut target_key: Option<Key> = None;
+
+    for part in trimmed.split('+') {
+        let p = part.trim().to_lowercase();
+        match p.as_str() {
+            "ctrl" | "control" | "cmd" => want_ctrl = true,
+            "shift" => want_shift = true,
+            "alt" | "option" => want_alt = true,
+            k => {
+                target_key = parse_key_name(k);
+            }
+        }
+    }
+
+    let Some(expected_key) = target_key else {
+        return false;
+    };
+
+    let has_ctrl = modifiers.ctrl || modifiers.command;
+    expected_key == key
+        && has_ctrl == want_ctrl
+        && modifiers.shift == want_shift
+        && modifiers.alt == want_alt
+}
+
+fn parse_key_name(name: &str) -> Option<Key> {
+    let k = match name {
+        "tab" => Key::Tab,
+        "enter" | "return" => Key::Enter,
+        "esc" | "escape" => Key::Escape,
+        "space" => Key::Space,
+        "insert" | "ins" => Key::Insert,
+        "delete" | "del" => Key::Delete,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "pageup" | "pgup" => Key::PageUp,
+        "pagedown" | "pgdn" => Key::PageDown,
+        "up" | "arrowup" => Key::ArrowUp,
+        "down" | "arrowdown" => Key::ArrowDown,
+        "left" | "arrowleft" => Key::ArrowLeft,
+        "right" | "arrowright" => Key::ArrowRight,
+        "equals" | "=" | "+" | "plus" => Key::Equals,
+        "minus" | "-" => Key::Minus,
+        "a" => Key::A,
+        "b" => Key::B,
+        "c" => Key::C,
+        "d" => Key::D,
+        "e" => Key::E,
+        "f" => Key::F,
+        "g" => Key::G,
+        "h" => Key::H,
+        "i" => Key::I,
+        "j" => Key::J,
+        "k" => Key::K,
+        "l" => Key::L,
+        "m" => Key::M,
+        "n" => Key::N,
+        "o" => Key::O,
+        "p" => Key::P,
+        "q" => Key::Q,
+        "r" => Key::R,
+        "s" => Key::S,
+        "t" => Key::T,
+        "u" => Key::U,
+        "v" => Key::V,
+        "w" => Key::W,
+        "x" => Key::X,
+        "y" => Key::Y,
+        "z" => Key::Z,
+        "f1" => Key::F1,
+        "f2" => Key::F2,
+        "f3" => Key::F3,
+        "f4" => Key::F4,
+        "f5" => Key::F5,
+        "f6" => Key::F6,
+        "f7" => Key::F7,
+        "f8" => Key::F8,
+        "f9" => Key::F9,
+        "f10" => Key::F10,
+        "f11" => Key::F11,
+        "f12" => Key::F12,
+        _ => return None,
+    };
+    Some(k)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub hosts: Vec<HostConfig>,
-    #[serde(default)]
-    pub presets: Vec<WorkspacePreset>,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
     #[serde(default = "default_true")]
     pub confirm_dangerous_sync_cmd: bool,
     #[serde(default = "default_true")]
     pub confirm_multiline_paste: bool,
+    #[serde(default = "default_true")]
+    pub select_to_copy: bool,
+    #[serde(default = "default_true")]
+    pub ctrl_c_copies_when_selected: bool,
+    #[serde(default)]
+    pub right_click_action: RightClickAction,
+    #[serde(default)]
+    pub keybindings: KeybindingsConfig,
 }
 
 fn default_font_size() -> f32 {
@@ -115,10 +294,13 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             hosts: Vec::new(),
-            presets: Vec::new(),
             font_size: default_font_size(),
             confirm_dangerous_sync_cmd: true,
             confirm_multiline_paste: true,
+            select_to_copy: true,
+            ctrl_c_copies_when_selected: true,
+            right_click_action: RightClickAction::ContextMenu,
+            keybindings: KeybindingsConfig::default(),
         }
     }
 }
@@ -157,15 +339,14 @@ impl AppConfig {
                 .iter()
                 .map(|h| h.display_label())
                 .collect::<Vec<_>>()
-                .join(" → "),
+                .join(" -> "),
             Ok(_) => "直连".to_string(),
             Err(e) => format!("链路异常: {e}"),
         }
     }
 
     /// Determine config file path.
-    /// Portable mode: if `rust-mssh-config.json` exists next to the executable (or executable dir is writable on Windows),
-    /// use that; otherwise fall back to standard OS config directory.
+    /// Portable mode: prefers `rust-mssh-config.json` next to the executable on Windows.
     pub fn default_config_path() -> PathBuf {
         if let Ok(exe_path) = std::env::current_exe() {
             if let Some(exe_dir) = exe_path.parent() {
@@ -175,7 +356,6 @@ impl AppConfig {
                 }
                 #[cfg(target_os = "windows")]
                 {
-                    // Prefer portable config next to the .exe on Windows Server
                     let probe = exe_dir.join(".rust-mssh-write-test");
                     if fs::write(&probe, b"").is_ok() {
                         let _ = fs::remove_file(&probe);
@@ -255,7 +435,7 @@ mod tests {
         let chain = cfg.resolve_jump_chain("3").expect("should resolve");
         let names: Vec<&str> = chain.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(names, vec!["bastion-a", "bastion-b", "prod-db"]);
-        assert_eq!(cfg.format_jump_path("3"), "bastion-a → bastion-b → prod-db");
+        assert_eq!(cfg.format_jump_path("3"), "bastion-a -> bastion-b -> prod-db");
     }
 
     #[test]
@@ -281,5 +461,25 @@ mod tests {
 
         let err = cfg.resolve_jump_chain("1").unwrap_err();
         assert!(err.to_string().contains("找不到主机配置"));
+    }
+
+    #[test]
+    fn test_shortcut_matcher() {
+        assert!(shortcut_matches("Ctrl+Tab", Key::Tab, Modifiers::CTRL));
+        assert!(!shortcut_matches(
+            "Ctrl+Tab",
+            Key::Tab,
+            Modifiers::CTRL | Modifiers::SHIFT
+        ));
+        assert!(shortcut_matches(
+            "Ctrl+Shift+Tab",
+            Key::Tab,
+            Modifiers::CTRL | Modifiers::SHIFT
+        ));
+        assert!(shortcut_matches(
+            "Ctrl+Shift+C",
+            Key::C,
+            Modifiers::CTRL | Modifiers::SHIFT
+        ));
     }
 }

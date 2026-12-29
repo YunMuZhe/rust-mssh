@@ -394,6 +394,6 @@ mod tests {
 
         let web1 = cfg.hosts.iter().find(|h| h.name == "生产Web-01").unwrap();
         assert_eq!(web1.jump_host_id.as_deref(), Some(bastion.id.as_str()));
-        assert_eq!(cfg.format_jump_path(&web1.id), "跳板机-A → 生产Web-01");
+        assert_eq!(cfg.format_jump_path(&web1.id), "跳板机-A -> 生产Web-01");
     }
 }
