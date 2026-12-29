@@ -8,8 +8,10 @@ mod ssh;
 mod terminal;
 
 use app::RustMsshApp;
+use eframe::egui_wgpu::{wgpu, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn error_log_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
@@ -41,9 +43,77 @@ fn install_panic_hook() {
     }));
 }
 
+fn make_wgpu_config() -> WgpuConfiguration {
+    let mut setup = WgpuSetupCreateNew::default();
+    setup.instance_descriptor.backends = wgpu::Backends::all();
+    setup.power_preference = wgpu::PowerPreference::LowPower;
+
+    // Allow selecting Windows WARP / Microsoft Basic Render Driver (DeviceType::Cpu)
+    // when no hardware GPU is available (e.g., Windows Server over RDP).
+    setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+        let mut candidates: Vec<(u8, &wgpu::Adapter)> = adapters
+            .iter()
+            .filter(|a| surface.map_or(true, |s| a.is_surface_supported(s)))
+            .map(|a| {
+                let info = a.get_info();
+                let priority = match info.device_type {
+                    wgpu::DeviceType::DiscreteGpu => 0,
+                    wgpu::DeviceType::IntegratedGpu => 1,
+                    wgpu::DeviceType::VirtualGpu => 2,
+                    wgpu::DeviceType::Cpu => 3,
+                    wgpu::DeviceType::Other => 4,
+                };
+                (priority, a)
+            })
+            .collect();
+
+        candidates.sort_by_key(|(prio, _)| *prio);
+
+        if let Some((_, best)) = candidates.first() {
+            let info = best.get_info();
+            tracing::info!(
+                "Selected wgpu adapter: {} ({:?}, {:?})",
+                info.name,
+                info.device_type,
+                info.backend
+            );
+            Ok((*best).clone())
+        } else {
+            let summary: Vec<String> = adapters
+                .iter()
+                .map(|a| {
+                    let i = a.get_info();
+                    format!("{} ({:?}/{:?})", i.name, i.device_type, i.backend)
+                })
+                .collect();
+            Err(format!(
+                "未找到兼容窗口表面的图形适配器 (共枚举到 {} 个: [{}])",
+                adapters.len(),
+                summary.join(", ")
+            ))
+        }
+    }));
+
+    setup.device_descriptor = Arc::new(|adapter| {
+        let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+        wgpu::DeviceDescriptor {
+            label: Some("rust-mssh wgpu device"),
+            required_features: wgpu::Features::default(),
+            required_limits: limits,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+        }
+    });
+
+    WgpuConfiguration {
+        wgpu_setup: WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
+}
+
 fn build_native_options(renderer: eframe::Renderer) -> eframe::NativeOptions {
     eframe::NativeOptions {
         renderer,
+        wgpu_options: make_wgpu_config(),
         viewport: egui::ViewportBuilder::default()
             .with_title("rust-mssh — 轻量便携多屏 SSH 终端")
             .with_inner_size([1280.0, 800.0])
@@ -83,7 +153,7 @@ fn main() {
         }
     };
 
-    // Prefer Wgpu (DX12 + Windows WARP software fallback on Windows Server / RDP),
+    // Prefer Wgpu (supports DX12 + Windows WARP software adapter on Windows Server / RDP),
     // and automatically fall back to Glow (OpenGL) if Wgpu initialization fails.
     if let Err(wgpu_err) = run_with_renderer(eframe::Renderer::Wgpu, rt.handle().clone()) {
         tracing::warn!("Wgpu renderer failed ({wgpu_err}), falling back to Glow...");
@@ -91,7 +161,7 @@ fn main() {
             report_fatal_error(
                 "rust-mssh 图形界面初始化失败",
                 &format!(
-                    "Wgpu (DX12/软件渲染) 启动失败:\n{wgpu_err}\n\nGlow (OpenGL) 兜底启动也失败:\n{glow_err}"
+                    "Wgpu (DX12/WARP软件渲染) 启动失败:\n{wgpu_err}\n\nGlow (OpenGL) 兜底启动也失败:\n{glow_err}"
                 ),
             );
         }
@@ -122,7 +192,7 @@ fn configure_fonts(ctx: &egui::Context) {
             if let Ok(bytes) = std::fs::read(path) {
                 fonts
                     .font_data
-                    .insert("cjk_fallback".to_owned(), FontData::from_owned(bytes));
+                    .insert("cjk_fallback".to_owned(), Arc::new(FontData::from_owned(bytes)));
                 fonts
                     .families
                     .entry(FontFamily::Proportional)

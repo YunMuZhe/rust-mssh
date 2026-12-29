@@ -167,6 +167,7 @@ impl TerminalEmulator {
                         cursor_rect,
                         0.0,
                         Stroke::new(1.0_f32, Color32::from_rgb(120, 130, 150)),
+                        egui::StrokeKind::Inside,
                     );
                 }
             }

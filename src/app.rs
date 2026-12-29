@@ -3,7 +3,7 @@ use crate::layout::compute_grid;
 use crate::safety::{detect_dangerous_command, is_multiline_paste};
 use crate::ssh::{spawn_ssh_session, SessionCommand, SessionEvent};
 use crate::terminal::{translate_egui_event, TerminalEmulator, TranslatedInput};
-use egui::{Color32, Frame, Margin, RichText, Rounding, Sense, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Vec2};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -308,9 +308,9 @@ impl RustMsshApp {
 
         egui::TopBottomPanel::top("top_toolbar")
             .frame(
-                Frame::none()
+                Frame::NONE
                     .fill(sync_bar_bg)
-                    .inner_margin(Margin::symmetric(10.0, 6.0)),
+                    .inner_margin(Margin::symmetric(10, 6)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -445,9 +445,9 @@ impl RustMsshApp {
             .min_width(220.0)
             .max_width(420.0)
             .frame(
-                Frame::none()
+                Frame::NONE
                     .fill(Color32::from_rgb(22, 25, 33))
-                    .inner_margin(Margin::same(10.0)),
+                    .inner_margin(Margin::same(10)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -737,10 +737,10 @@ impl RustMsshApp {
 
         egui::CentralPanel::default()
             .frame(
-                Frame::none()
+                Frame::NONE
                     .fill(Color32::from_rgb(12, 14, 19))
                     .stroke(outer_stroke)
-                    .inner_margin(Margin::same(6.0)),
+                    .inner_margin(Margin::same(6)),
             )
             .show(ctx, |ui| {
                 if self.panes.is_empty() {
@@ -823,10 +823,10 @@ impl RustMsshApp {
 
                             let border_width = if is_sync_active || is_focused { 2.0_f32 } else { 1.0_f32 };
 
-                            Frame::none()
+                            Frame::NONE
                                 .fill(Color32::from_rgb(18, 20, 26))
                                 .stroke(Stroke::new(border_width, border_color))
-                                .rounding(Rounding::same(4.0))
+                                .corner_radius(CornerRadius::same(4))
                                 .show(ui, |ui| {
                                     ui.set_min_size(Vec2::new(pane_w, pane_h));
                                     ui.set_max_size(Vec2::new(pane_w, pane_h));
@@ -844,9 +844,9 @@ impl RustMsshApp {
                                         };
 
                                         let header_height = 24.0;
-                                        Frame::none()
+                                        Frame::NONE
                                             .fill(header_bg)
-                                            .inner_margin(Margin::symmetric(6.0, 2.0))
+                                            .inner_margin(Margin::symmetric(6, 2))
                                             .show(ui, |ui| {
                                                 ui.set_height(header_height);
                                                 ui.horizontal(|ui| {
@@ -1315,9 +1315,9 @@ impl eframe::App for RustMsshApp {
         // Status footer
         egui::TopBottomPanel::bottom("status_footer")
             .frame(
-                Frame::none()
+                Frame::NONE
                     .fill(Color32::from_rgb(20, 23, 30))
-                    .inner_margin(Margin::symmetric(10.0, 3.0)),
+                    .inner_margin(Margin::symmetric(10, 3)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
