@@ -23,7 +23,7 @@ pub enum SessionEvent {
     Disconnected(String),
 }
 
-struct ClientHandler;
+pub(crate) struct ClientHandler;
 
 #[async_trait]
 impl client::Handler for ClientHandler {
@@ -33,7 +33,6 @@ impl client::Handler for ClientHandler {
         &mut self,
         _server_public_key: &russh_keys::ssh_key::PublicKey,
     ) -> Result<bool, Self::Error> {
-        // MVP accepts host keys; known_hosts verification can be added in Phase 2.
         Ok(true)
     }
 }
@@ -78,45 +77,19 @@ async fn authenticate_handle(handle: &mut Handle<ClientHandler>, host: &HostConf
     Ok(())
 }
 
-/// Spawn an async SSH session task (supporting 0, 1, or N jump hops) and return command/event channels.
-pub fn spawn_ssh_session(
-    rt: &tokio::runtime::Handle,
-    chain: Vec<HostConfig>,
-    initial_cols: u16,
-    initial_rows: u16,
-    repaint_ctx: egui::Context,
-) -> (
-    mpsc::UnboundedSender<SessionCommand>,
-    mpsc::UnboundedReceiver<SessionEvent>,
-) {
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (evt_tx, evt_rx) = mpsc::unbounded_channel();
-
-    rt.spawn(async move {
-        if let Err(err) =
-            run_session(chain, initial_cols, initial_rows, cmd_rx, &evt_tx, &repaint_ctx).await
-        {
-            let _ = evt_tx.send(SessionEvent::Error(format!("{err:#}")));
-            repaint_ctx.request_repaint();
-        }
-    });
-
-    (cmd_tx, evt_rx)
-}
-
-async fn run_session(
-    chain: Vec<HostConfig>,
-    initial_cols: u16,
-    initial_rows: u16,
-    mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
-    evt_tx: &mpsc::UnboundedSender<SessionEvent>,
-    repaint_ctx: &egui::Context,
-) -> Result<()> {
+/// Connect through an arbitrary-length jump host chain (0, 1, or N hops).
+/// Returns all open handles in order (keep them all alive until the session finishes).
+pub(crate) async fn connect_jump_chain<F>(
+    chain: &[HostConfig],
+    mut on_status: F,
+) -> Result<Vec<Handle<ClientHandler>>>
+where
+    F: FnMut(String),
+{
     if chain.is_empty() {
         bail!("主机连接链为空");
     }
 
-    // Keep all intermediate jump host handles alive for the lifetime of the target session.
     let mut handles: Vec<Handle<ClientHandler>> = Vec::with_capacity(chain.len());
 
     for (idx, hop) in chain.iter().enumerate() {
@@ -132,8 +105,7 @@ async fn run_session(
                 hop.port
             )
         };
-        let _ = evt_tx.send(SessionEvent::Status(step_msg));
-        repaint_ctx.request_repaint();
+        on_status(step_msg);
 
         let ssh_cfg = make_ssh_config();
         let mut handle = if idx == 0 {
@@ -170,6 +142,57 @@ async fn run_session(
         authenticate_handle(&mut handle, hop).await?;
         handles.push(handle);
     }
+
+    Ok(handles)
+}
+
+pub(crate) async fn disconnect_handles(mut handles: Vec<Handle<ClientHandler>>) {
+    while let Some(h) = handles.pop() {
+        let _ = h
+            .disconnect(russh::Disconnect::ByApplication, "closed", "en")
+            .await;
+    }
+}
+
+/// Spawn an async SSH session task (supporting 0, 1, or N jump hops) and return command/event channels.
+pub fn spawn_ssh_session(
+    rt: &tokio::runtime::Handle,
+    chain: Vec<HostConfig>,
+    initial_cols: u16,
+    initial_rows: u16,
+    repaint_ctx: egui::Context,
+) -> (
+    mpsc::UnboundedSender<SessionCommand>,
+    mpsc::UnboundedReceiver<SessionEvent>,
+) {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (evt_tx, evt_rx) = mpsc::unbounded_channel();
+
+    rt.spawn(async move {
+        if let Err(err) =
+            run_session(chain, initial_cols, initial_rows, cmd_rx, &evt_tx, &repaint_ctx).await
+        {
+            let _ = evt_tx.send(SessionEvent::Error(format!("{err:#}")));
+            repaint_ctx.request_repaint();
+        }
+    });
+
+    (cmd_tx, evt_rx)
+}
+
+async fn run_session(
+    chain: Vec<HostConfig>,
+    initial_cols: u16,
+    initial_rows: u16,
+    mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
+    evt_tx: &mpsc::UnboundedSender<SessionEvent>,
+    repaint_ctx: &egui::Context,
+) -> Result<()> {
+    let handles = connect_jump_chain(&chain, |msg| {
+        let _ = evt_tx.send(SessionEvent::Status(msg));
+        repaint_ctx.request_repaint();
+    })
+    .await?;
 
     let target = handles
         .last()
@@ -252,12 +275,6 @@ async fn run_session(
         }
     }
 
-    // Explicitly close handles in reverse order
-    while let Some(h) = handles.pop() {
-        let _ = h
-            .disconnect(russh::Disconnect::ByApplication, "closed", "en")
-            .await;
-    }
-
+    disconnect_handles(handles).await;
     Ok(())
 }

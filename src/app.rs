@@ -4,6 +4,7 @@ use crate::config::{
 use crate::import_export::{export_excel_template, import_hosts_from_file};
 use crate::layout::compute_grid;
 use crate::safety::{detect_dangerous_command, is_multiline_paste};
+use crate::sftp::{format_bytes, spawn_sftp_session, SftpCommand, SftpEntry, SftpEvent};
 use crate::ssh::{spawn_ssh_session, SessionCommand, SessionEvent};
 use crate::terminal::{translate_egui_event, TerminalEmulator, TranslatedInput};
 use egui::{
@@ -144,6 +145,58 @@ struct HostEditorState {
     error_msg: Option<String>,
 }
 
+struct SftpWindowState {
+    host_title: String,
+    current_dir: String,
+    path_input: String,
+    entries: Vec<SftpEntry>,
+    status_text: String,
+    progress: Option<(String, u64, u64)>,
+    new_dir_name: String,
+    pending_overwrite: Option<(PathBuf, String, String)>,
+    pending_delete: Option<(String, bool)>,
+    cmd_tx: mpsc::UnboundedSender<SftpCommand>,
+    evt_rx: mpsc::UnboundedReceiver<SftpEvent>,
+}
+
+impl SftpWindowState {
+    fn poll_events(&mut self) {
+        while let Ok(evt) = self.evt_rx.try_recv() {
+            match evt {
+                SftpEvent::Status(s) => self.status_text = s,
+                SftpEvent::DirListing { path, entries } => {
+                    self.current_dir = path.clone();
+                    self.path_input = path;
+                    self.entries = entries;
+                    self.status_text = format!("共 {} 项", self.entries.len());
+                }
+                SftpEvent::TransferProgress {
+                    label,
+                    done_bytes,
+                    total_bytes,
+                } => {
+                    self.progress = Some((label, done_bytes, total_bytes));
+                }
+                SftpEvent::TransferDone(msg) => {
+                    self.progress = None;
+                    self.status_text = msg;
+                }
+                SftpEvent::OverwriteRequired {
+                    local_path,
+                    remote_dir,
+                    file_name,
+                } => {
+                    self.pending_overwrite = Some((local_path, remote_dir, file_name));
+                }
+                SftpEvent::Error(err) => {
+                    self.progress = None;
+                    self.status_text = format!("错误: {err}");
+                }
+            }
+        }
+    }
+}
+
 enum PendingConfirmation {
     DangerousSyncCommand {
         command_preview: String,
@@ -179,6 +232,7 @@ pub struct RustMsshApp {
 
     // Modals
     host_editor: Option<HostEditorState>,
+    sftp_window: Option<SftpWindowState>,
     show_settings_modal: bool,
     pending_confirm: Option<PendingConfirmation>,
 }
@@ -204,6 +258,7 @@ impl RustMsshApp {
             sync_line_buffer: String::new(),
             last_workspace_size: vec2(1020.0, 720.0),
             host_editor: None,
+            sftp_window: None,
             show_settings_modal: false,
             pending_confirm: None,
         }
@@ -394,6 +449,41 @@ impl RustMsshApp {
         }
     }
 
+    fn open_sftp_for_host(&mut self, host_id: &str, ctx: &egui::Context) {
+        if let Some(old) = self.sftp_window.take() {
+            let _ = old.cmd_tx.send(SftpCommand::Disconnect);
+        }
+        let host_title = self
+            .config
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .map(|h| h.display_label())
+            .unwrap_or_else(|| host_id.to_string());
+
+        match self.config.resolve_jump_chain(host_id) {
+            Ok(chain) => {
+                let (cmd_tx, evt_rx) = spawn_sftp_session(&self.rt, chain, ctx.clone());
+                self.sftp_window = Some(SftpWindowState {
+                    host_title,
+                    current_dir: ".".to_string(),
+                    path_input: ".".to_string(),
+                    entries: Vec::new(),
+                    status_text: "正在连接 SFTP...".to_string(),
+                    progress: None,
+                    new_dir_name: String::new(),
+                    pending_overwrite: None,
+                    pending_delete: None,
+                    cmd_tx,
+                    evt_rx,
+                });
+            }
+            Err(err) => {
+                self.status_toast = Some(format!("打开 SFTP 失败: {err:#}"));
+            }
+        }
+    }
+
     fn handle_export_template(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name("rust-mssh-hosts-template.xlsx")
@@ -468,6 +558,7 @@ impl RustMsshApp {
     /// Process global app shortcuts & terminal keyboard input.
     fn handle_terminal_input(&mut self, ctx: &egui::Context) {
         if self.host_editor.is_some()
+            || self.sftp_window.is_some()
             || self.show_settings_modal
             || self.pending_confirm.is_some()
             || self.panes.is_empty()
@@ -811,6 +902,28 @@ impl RustMsshApp {
                             .clicked()
                         {
                             self.show_settings_modal = true;
+                        }
+
+                        let focused_host_id = self
+                            .focused_pane_id
+                            .as_ref()
+                            .and_then(|fid| self.panes.iter().find(|p| &p.pane_id == fid))
+                            .map(|p| p.host_id.clone());
+
+                        let sftp_btn = egui::Button::new(
+                            RichText::new("SFTP 传文件")
+                                .size(12.5)
+                                .color(Color32::from_rgb(186, 230, 253)),
+                        )
+                        .fill(Color32::from_rgb(24, 48, 74));
+                        if ui
+                            .add_enabled(focused_host_id.is_some(), sftp_btn)
+                            .on_hover_text("打开当前主机的类 Xftp 文件传输窗口（自动走跳板机）")
+                            .clicked()
+                        {
+                            if let Some(hid) = focused_host_id {
+                                self.open_sftp_for_host(&hid, ctx);
+                            }
                         }
 
                         if ui
@@ -1229,6 +1342,7 @@ impl RustMsshApp {
                 let mut tab_close_action: Option<TabCloseAction> = None;
                 let mut reconnect_idx: Option<usize> = None;
                 let mut toggle_zoom_id: Option<String> = None;
+                let mut pending_sftp_host: Option<String> = None;
                 let mut pending_copy_text: Option<String> = None;
                 let mut pending_paste_trigger = false;
                 let mut pending_clear_pane: Option<usize> = None;
@@ -1350,6 +1464,13 @@ impl RustMsshApp {
                                                                 ui.close();
                                                             }
                                                             ui.separator();
+                                                            if ui.button("打开 SFTP 文件传输").clicked() {
+                                                                let hid = pane.host_id.clone();
+                                                                // Defer via reconnect or direct open below
+                                                                self.status_toast = Some(format!("打开 SFTP: {}", pane.title));
+                                                                pending_sftp_host = Some(hid);
+                                                                ui.close();
+                                                            }
                                                             if ui.button("重新连接").clicked() {
                                                                 reconnect_idx = Some(idx);
                                                                 ui.close();
@@ -1663,11 +1784,13 @@ impl RustMsshApp {
                                             is_keyboard_focused,
                                         );
 
-                                        // Mouse text selection (left-drag, double-click word, single-click clear)
+                                        // Mouse text selection (supports cross-screen auto-scroll & wheel-scroll while dragging!)
                                         if resp.double_clicked() {
                                             if let Some(pos) = resp.interact_pointer_pos() {
-                                                let cell = metrics.pos_to_cell(pos);
-                                                self.panes[pane_idx].emulator.select_word_at(cell);
+                                                let (vr, vc) = metrics.pos_to_viewport_cell(pos);
+                                                self.panes[pane_idx]
+                                                    .emulator
+                                                    .select_word_at(vr, vc);
                                                 if select_to_copy {
                                                     pending_copy_text = self.panes[pane_idx]
                                                         .emulator
@@ -1677,15 +1800,46 @@ impl RustMsshApp {
                                         } else if resp.drag_started_by(egui::PointerButton::Primary)
                                         {
                                             if let Some(pos) = resp.interact_pointer_pos() {
-                                                let cell = metrics.pos_to_cell(pos);
-                                                self.panes[pane_idx].emulator.start_selection(cell);
-                                            }
-                                        } else if resp.dragged_by(egui::PointerButton::Primary) {
-                                            if let Some(pos) = resp.interact_pointer_pos() {
-                                                let cell = metrics.pos_to_cell(pos);
+                                                let (vr, vc) = metrics.pos_to_viewport_cell(pos);
                                                 self.panes[pane_idx]
                                                     .emulator
-                                                    .update_selection(cell);
+                                                    .start_selection(vr, vc);
+                                            }
+                                        } else if resp.dragged_by(egui::PointerButton::Primary) {
+                                            if let Some(pos) = ctx.pointer_interact_pos() {
+                                                // Auto-scroll smoothly when dragging past top/bottom edge
+                                                if pos.y < rect.top() + 8.0 {
+                                                    let speed = ((rect.top() + 8.0 - pos.y) / 14.0)
+                                                        .ceil()
+                                                        .clamp(1.0, 5.0)
+                                                        as isize;
+                                                    self.panes[pane_idx].emulator.scroll_by(speed);
+                                                    ctx.request_repaint();
+                                                } else if pos.y > rect.bottom() - 8.0 {
+                                                    let speed = ((pos.y - (rect.bottom() - 8.0))
+                                                        / 14.0)
+                                                        .ceil()
+                                                        .clamp(1.0, 5.0)
+                                                        as isize;
+                                                    self.panes[pane_idx].emulator.scroll_by(-speed);
+                                                    ctx.request_repaint();
+                                                }
+
+                                                // Also allow mouse wheel scrolling while holding left mouse button!
+                                                let wheel_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                                                if wheel_y.abs() > 1.0 {
+                                                    let lines = (wheel_y / 18.0).round() as isize;
+                                                    if lines != 0 {
+                                                        self.panes[pane_idx]
+                                                            .emulator
+                                                            .scroll_by(lines);
+                                                    }
+                                                }
+
+                                                let (vr, vc) = metrics.pos_to_viewport_cell(pos);
+                                                self.panes[pane_idx]
+                                                    .emulator
+                                                    .update_selection(vr, vc);
                                             }
                                         } else if resp.drag_stopped_by(egui::PointerButton::Primary)
                                         {
@@ -1754,8 +1908,8 @@ impl RustMsshApp {
                                             }
                                         }
 
-                                        // Mouse wheel scrollback
-                                        if resp.hovered() {
+                                        // Mouse wheel scrollback (when not actively dragging)
+                                        if resp.hovered() && !resp.dragged_by(egui::PointerButton::Primary) {
                                             let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
                                             if scroll_y.abs() > 1.0 {
                                                 let lines = (scroll_y / 20.0).round() as isize;
@@ -1820,10 +1974,292 @@ impl RustMsshApp {
                     }
                     self.request_terminal_focus = true;
                 }
+                if let Some(hid) = pending_sftp_host {
+                    self.open_sftp_for_host(&hid, ctx);
+                }
                 if let Some(action) = tab_close_action {
                     self.apply_tab_close_action(action);
                 }
             });
+    }
+
+    fn render_sftp_window(&mut self, ctx: &egui::Context) {
+        let Some(mut sftp) = self.sftp_window.take() else {
+            return;
+        };
+        sftp.poll_events();
+
+        let mut open = true;
+        let title = format!("SFTP 文件传输 — {}", sftp.host_title);
+
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2(720.0, 520.0))
+            .min_size(vec2(560.0, 380.0))
+            .show(ctx, |ui| {
+                // Path navigation bar
+                ui.horizontal(|ui| {
+                    if ui.button("上级 ..").clicked() {
+                        let parent = parent_remote_dir(&sftp.current_dir);
+                        let _ = sftp.cmd_tx.send(SftpCommand::ListDir(parent));
+                    }
+                    if ui.button("刷新").clicked() {
+                        let _ = sftp
+                            .cmd_tx
+                            .send(SftpCommand::ListDir(sftp.current_dir.clone()));
+                    }
+                    let path_resp = ui.add(
+                        egui::TextEdit::singleline(&mut sftp.path_input)
+                            .desired_width(ui.available_width() - 60.0),
+                    );
+                    if (path_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                        || ui.button("前往").clicked()
+                    {
+                        let target = sftp.path_input.trim().to_string();
+                        if !target.is_empty() {
+                            let _ = sftp.cmd_tx.send(SftpCommand::ListDir(target));
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // Upload & Mkdir toolbar
+                ui.horizontal(|ui| {
+                    let up_btn = egui::Button::new(
+                        RichText::new("+ 上传文件 (支持多选)")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(37, 99, 235));
+                    if ui.add(up_btn).clicked() {
+                        if let Some(files) = rfd::FileDialog::new().pick_files() {
+                            for file in files {
+                                let _ = sftp.cmd_tx.send(SftpCommand::Upload {
+                                    local_path: file,
+                                    remote_dir: sftp.current_dir.clone(),
+                                    overwrite: false,
+                                });
+                            }
+                        }
+                    }
+
+                    ui.separator();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut sftp.new_dir_name)
+                            .hint_text("新文件夹名称...")
+                            .desired_width(160.0),
+                    );
+                    if ui
+                        .add_enabled(
+                            !sftp.new_dir_name.trim().is_empty(),
+                            egui::Button::new("新建目录"),
+                        )
+                        .clicked()
+                    {
+                        let name = sftp.new_dir_name.trim().to_string();
+                        sftp.new_dir_name.clear();
+                        let _ = sftp.cmd_tx.send(SftpCommand::MakeDir {
+                            parent_dir: sftp.current_dir.clone(),
+                            name,
+                        });
+                    }
+                });
+
+                // Live transfer progress bar
+                if let Some((label, done, total)) = &sftp.progress {
+                    ui.add_space(6.0);
+                    let frac = if *total > 0 {
+                        (*done as f32 / *total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let text = format!(
+                        "{label}: {} / {} ({:.0}%)",
+                        format_bytes(*done),
+                        format_bytes(*total),
+                        frac * 100.0
+                    );
+                    ui.add(egui::ProgressBar::new(frac).text(text));
+                }
+
+                // Inline overwrite confirmation banner
+                if let Some((local_path, remote_dir, file_name)) = sftp.pending_overwrite.clone() {
+                    ui.add_space(6.0);
+                    Frame::NONE
+                        .fill(Color32::from_rgb(90, 35, 20))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "远程目录已存在同名文件 '{file_name}'，确认覆盖？"
+                                    ))
+                                    .color(Color32::from_rgb(254, 215, 170)),
+                                );
+                                if ui.button("确认覆盖").clicked() {
+                                    let _ = sftp.cmd_tx.send(SftpCommand::Upload {
+                                        local_path,
+                                        remote_dir,
+                                        overwrite: true,
+                                    });
+                                    sftp.pending_overwrite = None;
+                                }
+                                if ui.button("取消").clicked() {
+                                    sftp.pending_overwrite = None;
+                                }
+                            });
+                        });
+                }
+
+                // Inline delete confirmation banner
+                if let Some((remote_path, is_dir)) = sftp.pending_delete.clone() {
+                    ui.add_space(6.0);
+                    Frame::NONE
+                        .fill(Color32::from_rgb(100, 24, 28))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("确认删除远程路径: {remote_path} ？"))
+                                        .color(Color32::from_rgb(254, 202, 202)),
+                                );
+                                if ui.button("确认删除").clicked() {
+                                    let _ = sftp.cmd_tx.send(SftpCommand::Delete {
+                                        remote_path,
+                                        is_dir,
+                                        parent_dir: sftp.current_dir.clone(),
+                                    });
+                                    sftp.pending_delete = None;
+                                }
+                                if ui.button("取消").clicked() {
+                                    sftp.pending_delete = None;
+                                }
+                            });
+                        });
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+
+                // File list table
+                let mut nav_to: Option<String> = None;
+                let mut dl_entry: Option<SftpEntry> = None;
+                let mut del_entry: Option<(String, bool)> = None;
+
+                egui::ScrollArea::vertical()
+                    .id_salt("sftp_entries_scroll")
+                    .max_height(ui.available_height() - 28.0)
+                    .show(ui, |ui| {
+                        for entry in &sftp.entries {
+                            Frame::NONE
+                                .fill(Color32::from_rgb(20, 26, 36))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let (tag, tag_color) = if entry.is_dir {
+                                            ("[DIR] ", Color32::from_rgb(96, 165, 250))
+                                        } else {
+                                            ("[FILE]", Color32::from_rgb(148, 163, 184))
+                                        };
+                                        ui.label(RichText::new(tag).monospace().color(tag_color));
+
+                                        let name_w = (ui.available_width() - 210.0).max(120.0);
+                                        ui.allocate_ui_with_layout(
+                                            vec2(name_w, 18.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.style_mut().wrap_mode =
+                                                    Some(TextWrapMode::Truncate);
+                                                let resp = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&entry.name).color(
+                                                            if entry.is_dir {
+                                                                Color32::from_rgb(191, 219, 254)
+                                                            } else {
+                                                                Color32::from_rgb(226, 232, 240)
+                                                            },
+                                                        ),
+                                                    )
+                                                    .sense(Sense::click()),
+                                                );
+                                                if entry.is_dir && resp.double_clicked() {
+                                                    nav_to = Some(entry.path.clone());
+                                                }
+                                            },
+                                        );
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("删除").clicked() {
+                                                    del_entry =
+                                                        Some((entry.path.clone(), entry.is_dir));
+                                                }
+                                                if entry.is_dir {
+                                                    if ui.small_button("进入").clicked() {
+                                                        nav_to = Some(entry.path.clone());
+                                                    }
+                                                } else if ui.small_button("下载").clicked() {
+                                                    dl_entry = Some(entry.clone());
+                                                }
+                                                ui.add_space(6.0);
+                                                let sz = if entry.is_dir {
+                                                    "-".to_string()
+                                                } else {
+                                                    format_bytes(entry.size)
+                                                };
+                                                ui.label(
+                                                    RichText::new(sz)
+                                                        .small()
+                                                        .monospace()
+                                                        .color(Color32::from_rgb(148, 163, 184)),
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(2.0);
+                        }
+                    });
+
+                if let Some(dir) = nav_to {
+                    let _ = sftp.cmd_tx.send(SftpCommand::ListDir(dir));
+                }
+                if let Some(entry) = dl_entry {
+                    if let Some(save_path) = rfd::FileDialog::new()
+                        .set_file_name(&entry.name)
+                        .save_file()
+                    {
+                        let _ = sftp.cmd_tx.send(SftpCommand::Download {
+                            remote_path: entry.path,
+                            local_path: save_path,
+                        });
+                    }
+                }
+                if let Some(del) = del_entry {
+                    sftp.pending_delete = Some(del);
+                }
+
+                ui.separator();
+                ui.label(
+                    RichText::new(&sftp.status_text)
+                        .small()
+                        .color(Color32::from_rgb(148, 163, 184)),
+                );
+            });
+
+        if open {
+            self.sftp_window = Some(sftp);
+        } else {
+            let _ = sftp.cmd_tx.send(SftpCommand::Disconnect);
+            self.request_terminal_focus = true;
+        }
     }
 
     fn render_settings_modal(&mut self, ctx: &egui::Context) {
@@ -2327,6 +2763,7 @@ impl egui_software_backend::App for RustMsshApp {
         self.render_sidebar(ui, &ctx);
         self.render_terminal_workspace(ui, &ctx);
         self.render_host_editor_modal(&ctx);
+        self.render_sftp_window(&ctx);
         self.render_settings_modal(&ctx);
         self.render_confirmation_modal(&ctx);
 
@@ -2369,6 +2806,18 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, active_color: Color32) -> egu
     }
 
     response
+}
+
+fn parent_remote_dir(dir: &str) -> String {
+    let trimmed = dir.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/".to_string();
+    }
+    match trimmed.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(idx) => trimmed[..idx].to_string(),
+        None => "/".to_string(),
+    }
 }
 
 fn terminal_focus_id(pane_id: &str) -> egui::Id {

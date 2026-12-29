@@ -1,10 +1,14 @@
 use egui::{Color32, Event, FontId, Key, Modifiers, Painter, Pos2, Rect, Stroke, Vec2};
+use std::num::NonZeroU16;
 
 const SCROLLBACK_LEN: usize = 5000;
 
+/// Scrollback-anchored cell coordinate.
+/// `line_from_bottom == 0` is the bottom-most line of the live screen;
+/// larger values are higher up in the screen or scrollback history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellPos {
-    pub row: u16,
+    pub line_from_bottom: usize,
     pub col: u16,
 }
 
@@ -15,25 +19,30 @@ pub struct Selection {
 }
 
 impl Selection {
+    /// Returns `(top, bottom)` in visual reading order (top has larger `line_from_bottom`).
     pub fn ordered(&self) -> (CellPos, CellPos) {
-        if (self.anchor.row, self.anchor.col) <= (self.head.row, self.head.col) {
+        if self.anchor.line_from_bottom > self.head.line_from_bottom {
+            (self.anchor, self.head)
+        } else if self.anchor.line_from_bottom < self.head.line_from_bottom {
+            (self.head, self.anchor)
+        } else if self.anchor.col <= self.head.col {
             (self.anchor, self.head)
         } else {
             (self.head, self.anchor)
         }
     }
 
-    pub fn contains(&self, row: u16, col: u16) -> bool {
-        let (start, end) = self.ordered();
-        if row < start.row || row > end.row {
+    pub fn contains_logical(&self, line_from_bottom: usize, col: u16) -> bool {
+        let (top, bottom) = self.ordered();
+        if line_from_bottom > top.line_from_bottom || line_from_bottom < bottom.line_from_bottom {
             return false;
         }
-        if start.row == end.row {
-            col >= start.col && col <= end.col
-        } else if row == start.row {
-            col >= start.col
-        } else if row == end.row {
-            col <= end.col
+        if top.line_from_bottom == bottom.line_from_bottom {
+            col >= top.col && col <= bottom.col
+        } else if line_from_bottom == top.line_from_bottom {
+            col >= top.col
+        } else if line_from_bottom == bottom.line_from_bottom {
+            col <= bottom.col
         } else {
             true
         }
@@ -50,14 +59,14 @@ pub struct RenderMetrics {
 }
 
 impl RenderMetrics {
-    pub fn pos_to_cell(&self, pos: Pos2) -> CellPos {
+    pub fn pos_to_viewport_cell(&self, pos: Pos2) -> (u16, u16) {
         let col = ((pos.x - self.inner_rect.left()) / self.cell_width)
             .floor()
             .clamp(0.0, (self.fit_cols.saturating_sub(1)) as f32) as u16;
         let row = ((pos.y - self.inner_rect.top()) / self.cell_height)
             .floor()
             .clamp(0.0, (self.fit_rows.saturating_sub(1)) as f32) as u16;
-        CellPos { row, col }
+        (row, col)
     }
 }
 
@@ -74,7 +83,11 @@ impl TerminalEmulator {
         let cols = cols.max(20);
         let rows = rows.max(5);
         Self {
-            parser: vt100::Parser::new(rows, cols, SCROLLBACK_LEN),
+            parser: vt100::Parser::new(
+                NonZeroU16::new(rows).unwrap(),
+                NonZeroU16::new(cols).unwrap(),
+                SCROLLBACK_LEN,
+            ),
             cols,
             rows,
             scroll_offset: 0,
@@ -82,10 +95,21 @@ impl TerminalEmulator {
         }
     }
 
+    pub fn viewport_to_logical(&self, viewport_row: u16, col: u16) -> CellPos {
+        let (screen_rows_nz, _) = self.parser.screen().size();
+        let screen_rows = screen_rows_nz.get();
+        let vr = viewport_row.min(screen_rows.saturating_sub(1));
+        let line_from_bottom = self.scroll_offset + (screen_rows.saturating_sub(1) - vr) as usize;
+        CellPos {
+            line_from_bottom,
+            col,
+        }
+    }
+
     pub fn process(&mut self, bytes: &[u8]) {
         self.parser.process(bytes);
         if self.scroll_offset > 0 {
-            self.parser.set_scrollback(self.scroll_offset);
+            self.parser.screen_mut().set_scrollback(self.scroll_offset);
         }
     }
 
@@ -106,7 +130,10 @@ impl TerminalEmulator {
         if cols != self.cols || rows != self.rows {
             self.cols = cols;
             self.rows = rows;
-            self.parser.set_size(rows, cols);
+            self.parser.set_size(
+                NonZeroU16::new(rows).unwrap(),
+                NonZeroU16::new(cols).unwrap(),
+            );
             true
         } else {
             false
@@ -122,29 +149,34 @@ impl TerminalEmulator {
         } else {
             self.scroll_offset = self.scroll_offset.saturating_sub((-delta_lines) as usize);
         }
-        self.parser.set_scrollback(self.scroll_offset);
+        self.parser.screen_mut().set_scrollback(self.scroll_offset);
         self.scroll_offset = self.parser.screen().scrollback();
     }
 
     pub fn reset_scroll(&mut self) {
         if self.scroll_offset != 0 {
             self.scroll_offset = 0;
-            self.parser.set_scrollback(0);
+            self.parser.screen_mut().set_scrollback(0);
         }
     }
 
-    pub fn start_selection(&mut self, pos: CellPos) {
+    pub fn start_selection(&mut self, viewport_row: u16, col: u16) {
+        let pos = self.viewport_to_logical(viewport_row, col);
         self.selection = Some(Selection {
             anchor: pos,
             head: pos,
         });
     }
 
-    pub fn update_selection(&mut self, pos: CellPos) {
+    pub fn update_selection(&mut self, viewport_row: u16, col: u16) {
+        let pos = self.viewport_to_logical(viewport_row, col);
         if let Some(sel) = &mut self.selection {
             sel.head = pos;
         } else {
-            self.start_selection(pos);
+            self.selection = Some(Selection {
+                anchor: pos,
+                head: pos,
+            });
         }
     }
 
@@ -153,14 +185,14 @@ impl TerminalEmulator {
     }
 
     pub fn has_non_empty_selection(&self) -> bool {
-        self.selected_text().map_or(false, |s| !s.is_empty())
+        self.selection.is_some()
     }
 
-    /// Double-click word selection at `(row, col)`.
-    pub fn select_word_at(&mut self, pos: CellPos) {
-        let screen = self.parser.screen();
-        let (rows, cols) = screen.size();
-        if pos.row >= rows || pos.col >= cols {
+    /// Double-click word selection at visible `(viewport_row, col)`.
+    pub fn select_word_at(&mut self, viewport_row: u16, col: u16) {
+        let (rows_nz, cols_nz) = self.parser.screen().size();
+        let (rows, cols) = (rows_nz.get(), cols_nz.get());
+        if viewport_row >= rows || col >= cols {
             return;
         }
         let is_word_char = |c: &str| {
@@ -171,9 +203,9 @@ impl TerminalEmulator {
                 })
         };
 
-        let mut left = pos.col;
+        let mut left = col;
         while left > 0 {
-            if let Some(cell) = screen.cell(pos.row, left - 1) {
+            if let Some(cell) = self.parser.screen().cell(viewport_row, left - 1) {
                 if is_word_char(&cell.contents()) {
                     left -= 1;
                     continue;
@@ -181,9 +213,9 @@ impl TerminalEmulator {
             }
             break;
         }
-        let mut right = pos.col;
+        let mut right = col;
         while right + 1 < cols {
-            if let Some(cell) = screen.cell(pos.row, right + 1) {
+            if let Some(cell) = self.parser.screen().cell(viewport_row, right + 1) {
                 if is_word_char(&cell.contents()) {
                     right += 1;
                     continue;
@@ -191,50 +223,82 @@ impl TerminalEmulator {
             }
             break;
         }
+        let line_from_bottom = self.viewport_to_logical(viewport_row, left).line_from_bottom;
         self.selection = Some(Selection {
             anchor: CellPos {
-                row: pos.row,
+                line_from_bottom,
                 col: left,
             },
             head: CellPos {
-                row: pos.row,
+                line_from_bottom,
                 col: right,
             },
         });
     }
 
-    /// Extract currently selected text from the visible screen.
-    pub fn selected_text(&self) -> Option<String> {
+    /// Extract full selected text across both scrollback history and live viewport.
+    pub fn selected_text(&mut self) -> Option<String> {
         let sel = self.selection?;
-        let (start, end) = sel.ordered();
-        let screen = self.parser.screen();
-        let (rows, cols) = screen.size();
+        let (top, bottom) = sel.ordered();
+        let (rows_nz, cols_nz) = self.parser.screen().size();
+        let (rows, cols) = (rows_nz.get(), cols_nz.get());
+        let rows_usize = rows as usize;
+        if rows_usize == 0 || cols == 0 {
+            return None;
+        }
 
+        let saved_scroll = self.scroll_offset;
         let mut lines = Vec::new();
-        for row in start.row..=end.row.min(rows.saturating_sub(1)) {
-            let c_start = if row == start.row { start.col } else { 0 };
-            let c_end = if row == end.row {
-                end.col.min(cols.saturating_sub(1))
-            } else {
-                cols.saturating_sub(1)
-            };
+        let mut cur_line = top.line_from_bottom;
 
-            let mut line = String::new();
-            for col in c_start..=c_end {
-                if let Some(cell) = screen.cell(row, col) {
-                    if cell.is_wide_continuation() {
-                        continue;
-                    }
-                    let txt = cell.contents();
-                    if txt.is_empty() {
-                        line.push(' ');
-                    } else {
-                        line.push_str(&txt);
+        loop {
+            // Compute a scrollback offset that brings `cur_line` into the visible viewport.
+            let target_scroll = cur_line.saturating_sub(rows_usize - 1);
+            self.parser.screen_mut().set_scrollback(target_scroll);
+            let actual_scroll = self.parser.screen().scrollback();
+
+            // Viewport row corresponding to `cur_line` at `actual_scroll`
+            let max_visible = actual_scroll + rows_usize - 1;
+            if cur_line <= max_visible && cur_line >= actual_scroll {
+                let viewport_row = (max_visible - cur_line) as u16;
+                let c_start = if cur_line == top.line_from_bottom {
+                    top.col
+                } else {
+                    0
+                };
+                let c_end = if cur_line == bottom.line_from_bottom {
+                    bottom.col.min(cols.saturating_sub(1))
+                } else {
+                    cols.saturating_sub(1)
+                };
+
+                let screen = self.parser.screen();
+                let mut line = String::new();
+                for col in c_start..=c_end {
+                    if let Some(cell) = screen.cell(viewport_row, col) {
+                        if cell.is_wide_continuation() {
+                            continue;
+                        }
+                        let txt = cell.contents();
+                        if txt.is_empty() {
+                            line.push(' ');
+                        } else {
+                            line.push_str(&txt);
+                        }
                     }
                 }
+                lines.push(line.trim_end().to_string());
             }
-            lines.push(line.trim_end().to_string());
+
+            if cur_line == bottom.line_from_bottom {
+                break;
+            }
+            cur_line -= 1;
         }
+
+        // Restore user's exact scrollback offset
+        self.parser.screen_mut().set_scrollback(saved_scroll);
+        self.scroll_offset = self.parser.screen().scrollback();
 
         let joined = lines.join("\n");
         if joined.is_empty() {
@@ -270,12 +334,15 @@ impl TerminalEmulator {
         let fit_rows = ((inner.height() / cell_height).floor() as i32).clamp(4, 200) as u16;
 
         let screen = self.parser.screen();
-        let (screen_rows, screen_cols) = screen.size();
+        let (screen_rows_nz, screen_cols_nz) = screen.size();
+        let (screen_rows, screen_cols) = (screen_rows_nz.get(), screen_cols_nz.get());
         let draw_rows = screen_rows.min(fit_rows);
         let draw_cols = screen_cols.min(fit_cols);
 
         for row in 0..draw_rows {
             let y = inner.top() + (row as f32) * cell_height;
+            let logical_line =
+                self.scroll_offset + (screen_rows.saturating_sub(1) - row) as usize;
             let mut col = 0u16;
             while col < draw_cols {
                 let Some(cell) = screen.cell(row, col) else {
@@ -306,7 +373,7 @@ impl TerminalEmulator {
                 }
 
                 if let Some(sel) = self.selection {
-                    if sel.contains(row, col) {
+                    if sel.contains_logical(logical_line, col) {
                         painter.rect_filled(cell_rect, 0.0, sel_bg);
                     }
                 }
@@ -381,7 +448,6 @@ fn vt_color_to_egui(color: vt100::Color, default: Color32, is_bg: bool) -> Color
 }
 
 fn ansi_256_to_rgb(idx: u8, is_bg: bool) -> Color32 {
-    // Refined Tokyo Night inspired ANSI palette
     const ANSI_16: [(u8, u8, u8); 16] = [
         (26, 31, 44),    // 0 black
         (247, 118, 142), // 1 red
@@ -460,7 +526,6 @@ pub fn translate_egui_event(event: &Event) -> Option<TranslatedInput> {
 }
 
 fn translate_key(key: Key, modifiers: Modifiers) -> Option<TranslatedInput> {
-    // Ctrl+<key> control codes (Ctrl+D -> 0x04, Ctrl+Z -> 0x1a, etc.)
     if modifiers.ctrl && !modifiers.alt && !modifiers.shift {
         if let Some(ctrl_byte) = key_to_ctrl_byte(key) {
             return Some(TranslatedInput::Bytes(vec![ctrl_byte]));
@@ -587,8 +652,31 @@ mod tests {
     fn test_text_selection_extract() {
         let mut emu = TerminalEmulator::new(40, 10);
         emu.process(b"hello world\r\nsecond line");
-        emu.start_selection(CellPos { row: 0, col: 6 });
-        emu.update_selection(CellPos { row: 0, col: 10 });
+        emu.start_selection(0, 6);
+        emu.update_selection(0, 10);
         assert_eq!(emu.selected_text().as_deref(), Some("world"));
+    }
+
+    #[test]
+    fn test_multiline_scrollback_selection_extract() {
+        let mut emu = TerminalEmulator::new(40, 10);
+        for i in 1..=35 {
+            emu.process(format!("line-{i:02}\r\n").as_bytes());
+        }
+        // Start selection near bottom of live screen
+        emu.start_selection(8, 6);
+        // Scroll up 20 lines into scrollback history and update selection to row 0
+        emu.scroll_by(20);
+        emu.update_selection(0, 0);
+
+        let text = emu.selected_text().expect("should extract multi-screen text");
+        let extracted_lines: Vec<&str> = text.lines().collect();
+        assert!(
+            extracted_lines.len() >= 25,
+            "expected >= 25 lines across scrollback, got {}",
+            extracted_lines.len()
+        );
+        assert!(text.contains("line-15"));
+        assert!(text.contains("line-34"));
     }
 }

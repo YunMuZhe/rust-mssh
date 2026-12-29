@@ -6,6 +6,7 @@ mod crypto;
 mod import_export;
 mod layout;
 mod safety;
+mod sftp;
 mod ssh;
 mod terminal;
 
