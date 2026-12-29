@@ -662,114 +662,130 @@ impl RustMsshApp {
                         self.show_sidebar = !self.show_sidebar;
                     }
 
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
 
-                    // Modern segmented control: Tabs | Multi-Screen Grid
+                    // Toggle Switch 1: 一屏多窗口 (OFF = Tabs, ON = Multi-Screen Grid)
+                    let mut is_grid = self.view_mode == ViewMode::Grid;
+                    let grid_enabled = !self.panes.is_empty();
+                    let grid_label = if self.panes.is_empty() {
+                        "一屏多窗口".to_string()
+                    } else {
+                        format!("一屏多窗口 ({})", self.panes.len())
+                    };
                     Frame::NONE
-                        .fill(Color32::from_rgb(12, 16, 24))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(40, 50, 70)))
+                        .fill(Color32::from_rgb(22, 29, 41))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_grid {
+                                Color32::from_rgb(59, 130, 246)
+                            } else {
+                                Color32::from_rgb(40, 50, 70)
+                            },
+                        ))
                         .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::same(2))
+                        .inner_margin(Margin::symmetric(9, 4))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-
-                                let tabs_active = self.view_mode == ViewMode::Tabs;
-                                let tabs_btn = egui::Button::new(
-                                    RichText::new("标签页")
-                                        .size(12.5)
-                                        .strong()
-                                        .color(if tabs_active {
-                                            Color32::WHITE
-                                        } else {
-                                            Color32::from_rgb(148, 163, 184)
-                                        }),
-                                )
-                                .fill(if tabs_active {
-                                    Color32::from_rgb(37, 99, 235)
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::NONE);
-
-                                if ui.add(tabs_btn).clicked() && !tabs_active {
-                                    self.toggle_view_mode();
-                                }
-
-                                let grid_active = self.view_mode == ViewMode::Grid;
-                                let grid_label = if self.panes.is_empty() {
-                                    "一屏多窗口".to_string()
-                                } else {
-                                    format!("一屏多窗口 ({})", self.panes.len())
-                                };
-                                let grid_btn = egui::Button::new(
-                                    RichText::new(grid_label)
-                                        .size(12.5)
-                                        .strong()
-                                        .color(if grid_active {
-                                            Color32::WHITE
-                                        } else {
-                                            Color32::from_rgb(148, 163, 184)
-                                        }),
-                                )
-                                .fill(if grid_active {
-                                    Color32::from_rgb(37, 99, 235)
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::NONE);
-
-                                if ui
-                                    .add_enabled(!self.panes.is_empty(), grid_btn)
+                            ui.add_enabled_ui(grid_enabled, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                                    ui.label(
+                                        RichText::new(grid_label)
+                                            .size(12.5)
+                                            .color(Color32::from_rgb(226, 232, 240)),
+                                    );
+                                    if toggle_switch(
+                                        ui,
+                                        &mut is_grid,
+                                        Color32::from_rgb(37, 99, 235),
+                                    )
                                     .on_hover_text(format!(
-                                        "一键将所有已打开的终端平铺在同一屏 ({})",
+                                        "开启后所有终端一屏平铺，关闭切回标签页 ({})",
                                         self.config.keybindings.toggle_grid
                                     ))
-                                    .clicked()
-                                    && !grid_active
-                                {
-                                    self.toggle_view_mode();
-                                }
+                                    .changed()
+                                    {
+                                        self.toggle_view_mode();
+                                    }
+                                    ui.label(
+                                        RichText::new(if is_grid { "ON" } else { "OFF" })
+                                            .size(11.5)
+                                            .strong()
+                                            .color(if is_grid {
+                                                Color32::from_rgb(96, 165, 250)
+                                            } else {
+                                                Color32::from_rgb(100, 116, 139)
+                                            }),
+                                    );
+                                });
                             });
                         });
 
-                    // Sync Input pill (in Grid mode with >= 2 panes)
+                    // Toggle Switch 2: 多屏同步输入 ON/OFF (in Grid mode with >= 2 panes)
                     if self.view_mode == ViewMode::Grid && self.panes.len() > 1 {
                         ui.add_space(6.0);
                         let sync_targets =
                             self.panes.iter().filter(|p| p.participates_in_sync).count();
-                        let sync_btn = if self.sync_mode {
-                            egui::Button::new(
-                                RichText::new(format!(
-                                    "● 同步输入中 ({sync_targets} 台) — 点击关闭"
-                                ))
-                                .size(12.5)
-                                .strong()
-                                .color(Color32::WHITE),
-                            )
-                            .fill(Color32::from_rgb(220, 38, 38))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(248, 113, 113)))
-                        } else {
-                            egui::Button::new(
-                                RichText::new("○ 单屏操作 — 开启同步输入")
-                                    .size(12.5)
-                                    .color(Color32::from_rgb(203, 213, 225)),
-                            )
-                            .fill(Color32::from_rgb(30, 41, 59))
-                        };
-
-                        if ui
-                            .add(sync_btn)
-                            .on_hover_text(format!(
-                                "快捷键: {}",
-                                self.config.keybindings.toggle_sync
+                        let mut sync_on = self.sync_mode;
+                        Frame::NONE
+                            .fill(if sync_on {
+                                Color32::from_rgb(127, 29, 29)
+                            } else {
+                                Color32::from_rgb(22, 29, 41)
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if sync_on {
+                                    Color32::from_rgb(248, 113, 113)
+                                } else {
+                                    Color32::from_rgb(40, 50, 70)
+                                },
                             ))
-                            .clicked()
-                        {
-                            self.sync_mode = !self.sync_mode;
-                            self.sync_line_buffer.clear();
-                            self.request_terminal_focus = true;
-                        }
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(9, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                                    ui.label(
+                                        RichText::new("多屏同步输入:")
+                                            .size(12.5)
+                                            .color(if sync_on {
+                                                Color32::WHITE
+                                            } else {
+                                                Color32::from_rgb(226, 232, 240)
+                                            }),
+                                    );
+                                    if toggle_switch(
+                                        ui,
+                                        &mut sync_on,
+                                        Color32::from_rgb(220, 38, 38),
+                                    )
+                                    .on_hover_text(format!(
+                                        "开启后向所有勾选「同步」的分屏群发命令 ({})",
+                                        self.config.keybindings.toggle_sync
+                                    ))
+                                    .changed()
+                                    {
+                                        self.sync_mode = sync_on;
+                                        self.sync_line_buffer.clear();
+                                        self.request_terminal_focus = true;
+                                    }
+                                    let state_txt = if sync_on {
+                                        format!("ON ({sync_targets}台)")
+                                    } else {
+                                        "OFF".to_string()
+                                    };
+                                    ui.label(
+                                        RichText::new(state_txt)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(if sync_on {
+                                                Color32::from_rgb(254, 202, 202)
+                                            } else {
+                                                Color32::from_rgb(100, 116, 139)
+                                            }),
+                                    );
+                                });
+                            });
                     }
 
                     if self.view_mode == ViewMode::Grid && self.zoomed_pane_id.is_some() {
@@ -2316,6 +2332,43 @@ impl egui_software_backend::App for RustMsshApp {
 
         self.handle_terminal_input(&ctx);
     }
+}
+
+/// Modern smooth pill toggle switch (iOS / Linear style).
+fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, active_color: Color32) -> egui::Response {
+    let desired_size = vec2(34.0, 18.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired_size, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
+        let radius = 0.5 * rect.height();
+        let bg_fill = if *on {
+            active_color
+        } else if response.hovered() {
+            Color32::from_rgb(64, 78, 100)
+        } else {
+            Color32::from_rgb(51, 65, 85)
+        };
+        let border = if *on {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0_f32, Color32::from_rgb(71, 85, 105))
+        };
+
+        ui.painter()
+            .rect(rect, radius, bg_fill, border, egui::StrokeKind::Inside);
+
+        let circle_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        let center = egui::pos2(circle_x, rect.center().y);
+        ui.painter()
+            .circle_filled(center, 0.72 * radius, Color32::WHITE);
+    }
+
+    response
 }
 
 fn terminal_focus_id(pane_id: &str) -> egui::Id {
