@@ -225,7 +225,7 @@ fn ansi_256_to_rgb(idx: u8, is_bg: bool) -> Color32 {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranslatedInput {
     Bytes(Vec<u8>),
     Enter,
@@ -233,18 +233,24 @@ pub enum TranslatedInput {
 }
 
 /// Convert an `egui::Event` into terminal byte sequences.
+/// Note: `egui-winit` intercepts Ctrl+C -> `Event::Copy` and Ctrl+X -> `Event::Cut`
+/// before emitting `Event::Key`, so we map them back to SIGINT (0x03) and Ctrl+X (0x18).
 pub fn translate_egui_event(event: &Event) -> Option<TranslatedInput> {
     match event {
-        Event::Text(text) => {
+        Event::Copy => Some(TranslatedInput::Bytes(vec![0x03])), // Ctrl+C (SIGINT)
+        Event::Cut => Some(TranslatedInput::Bytes(vec![0x18])),  // Ctrl+X
+        Event::Paste(text) => {
             if !text.is_empty() {
-                Some(TranslatedInput::Bytes(text.as_bytes().to_vec()))
+                Some(TranslatedInput::Paste(text.clone()))
             } else {
                 None
             }
         }
-        Event::Paste(text) => {
-            if !text.is_empty() {
-                Some(TranslatedInput::Paste(text.clone()))
+        Event::Text(text) => {
+            // Filter out ASCII control chars (< 0x20) since those are handled via Key/Copy/Cut.
+            let filtered: String = text.chars().filter(|&c| c as u32 >= 0x20).collect();
+            if !filtered.is_empty() {
+                Some(TranslatedInput::Bytes(filtered.into_bytes()))
             } else {
                 None
             }
@@ -260,13 +266,9 @@ pub fn translate_egui_event(event: &Event) -> Option<TranslatedInput> {
 }
 
 fn translate_key(key: Key, modifiers: Modifiers) -> Option<TranslatedInput> {
-    // Ctrl+<letter> control codes (Ctrl+C -> 0x03, Ctrl+D -> 0x04, etc.)
+    // Ctrl+<key> control codes (Ctrl+C -> 0x03, Ctrl+D -> 0x04, Ctrl+Z -> 0x1a, etc.)
     if modifiers.ctrl && !modifiers.alt {
         if let Some(ctrl_byte) = key_to_ctrl_byte(key) {
-            // Let Ctrl+Shift+V / Ctrl+V be handled by egui Paste event
-            if key == Key::V && (modifiers.shift || modifiers.command) {
-                return None;
-            }
             return Some(TranslatedInput::Bytes(vec![ctrl_byte]));
         }
     }
@@ -274,7 +276,13 @@ fn translate_key(key: Key, modifiers: Modifiers) -> Option<TranslatedInput> {
     let bytes: &[u8] = match key {
         Key::Enter => return Some(TranslatedInput::Enter),
         Key::Backspace => b"\x7f",
-        Key::Tab => b"\t",
+        Key::Tab => {
+            if modifiers.shift {
+                b"\x1b[Z"
+            } else {
+                b"\t"
+            }
+        }
         Key::Escape => b"\x1b",
         Key::ArrowUp => b"\x1b[A",
         Key::ArrowDown => b"\x1b[B",
@@ -331,7 +339,53 @@ fn key_to_ctrl_byte(key: Key) -> Option<u8> {
         Key::X => 0x18,
         Key::Y => 0x19,
         Key::Z => 0x1a,
+        Key::OpenBracket => 0x1b,  // Ctrl+[ (ESC)
+        Key::Backslash => 0x1c,    // Ctrl+\ (SIGQUIT)
+        Key::CloseBracket => 0x1d, // Ctrl+]
         _ => return None,
     };
     Some(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_copy_and_cut_map_to_ctrl_c_and_ctrl_x() {
+        assert_eq!(
+            translate_egui_event(&Event::Copy),
+            Some(TranslatedInput::Bytes(vec![0x03]))
+        );
+        assert_eq!(
+            translate_egui_event(&Event::Cut),
+            Some(TranslatedInput::Bytes(vec![0x18]))
+        );
+    }
+
+    #[test]
+    fn test_ctrl_d_and_ctrl_z() {
+        let ev_d = Event::Key {
+            key: Key::D,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        };
+        let ev_z = Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        };
+        assert_eq!(
+            translate_egui_event(&ev_d),
+            Some(TranslatedInput::Bytes(vec![0x04]))
+        );
+        assert_eq!(
+            translate_egui_event(&ev_z),
+            Some(TranslatedInput::Bytes(vec![0x1a]))
+        );
+    }
 }

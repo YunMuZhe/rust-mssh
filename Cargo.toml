@@ -7,7 +7,11 @@ license = "MIT"
 
 [dependencies]
 egui = { version = "0.34", features = ["default_fonts"] }
+egui-winit = { version = "0.34", features = ["clipboard"] }
 egui_software_backend = { version = "0.0.3", features = ["winit"] }
+calamine = "0.41"
+rust_xlsxwriter = "0.80"
+csv = "1.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 russh = "0.48"
 russh-keys = "0.48"

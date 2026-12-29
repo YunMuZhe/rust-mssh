@@ -89,16 +89,6 @@ pub struct WorkspacePreset {
     pub host_ids: Vec<String>,
 }
 
-impl WorkspacePreset {
-    pub fn new(name: String, host_ids: Vec<String>) -> Self {
-        Self {
-            id: Uuid::new_v4().to_string(),
-            name,
-            host_ids,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
